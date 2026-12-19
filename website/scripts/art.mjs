@@ -1,6 +1,6 @@
-/** Render the project header and link preview from typography and original parametric landscapes. */
+/** Render the project header and link preview from typography and the real 4K Ascend A3 Coral Reef output. */
 import { readFileSync as read, writeFileSync as write } from "node:fs";
-import { renderLandscapes } from "./landscapes.mjs";
+import sharp from "sharp";
 import satori from "satori";
 import { Resvg } from "@resvg/resvg-js";
 
@@ -53,11 +53,17 @@ const heading = (x, y, text, size, color) =>
     },
     text,
   );
-const wave = await renderLandscapes();
+
+// Real 4096x4096 MiniMax-H3-Image Ascend A3 output (zh4k-002 Coral Reef, SHA e177393f)
+const realPhoto = await sharp("public/gallery/zh4k-002-reef-1600.webp")
+  .resize(900, 900, { fit: "cover" })
+  .jpeg({ quality: 92 })
+  .toBuffer();
+
 function banner(width, height, kind) {
   const isProfile = kind === "profile",
     share = kind === "share";
-  const imageSize = isProfile ? 510 : share ? 674 : 766;
+  const imageSize = isProfile ? 520 : share ? 680 : 780;
   const pad = share ? 67 : 76;
   const logoY = isProfile ? 54 : 65;
   const textSize = isProfile ? 74 : share ? 103 : 114;
@@ -66,26 +72,26 @@ function banner(width, height, kind) {
       "img",
       {
         position: "absolute",
-        top: (height - imageSize) * 0.5,
+        top: (height - imageSize) * 0.45,
         right: 0,
         width: imageSize,
         height: imageSize,
       },
       undefined,
-      { src: "data:image/png;base64," + wave.toString("base64") },
+      { src: "data:image/jpeg;base64," + realPhoto.toString("base64") },
     ),
     box({
       right: 0,
       top: 0,
       height,
       width: imageSize + 2,
-      backgroundImage: `linear-gradient(90deg, ${night} 0%, rgba(6,29,44,.68) 24%, rgba(6,29,44,0) 69%)`,
+      backgroundImage: `linear-gradient(90deg, ${night} 0%, rgba(6,29,44,.78) 26%, rgba(6,29,44,.12) 72%, rgba(6,29,44,0) 100%)`,
     }),
     ...pixels.map(([x, y]) => rect(pad + 14 * x, logoY + 14 * y, 11, 11, x === 3 ? "#ff9368" : mint)),
     mono(
       pad + 81,
       logoY + 4,
-      isProfile ? "WU-JINTAO    /    ENGINEERING NOTES" : "4K IMAGE INFERENCE     /     ASCEND A3",
+      isProfile ? "WU-JINTAO  +  THEBEARCODING" : "4K IMAGE INFERENCE   /   ATLAS 800I A3",
       isProfile ? 19 : 22,
     ),
     heading(
@@ -96,13 +102,13 @@ function banner(width, height, kind) {
       frost,
     ),
     isProfile
-      ? mono(pad, 229, "vLLM-OMNI     +     ASCEND C     +     PYTORCH", 20, "#acc7d4")
+      ? mono(pad, 229, "vLLM-OMNI   +   ASCEND C   +   5 UPSTREAM PRS", 20, "#acc7d4")
       : heading(pad - 4, share ? 278 : 263, "on Ascend A3", textSize, mint),
   ];
   if (!isProfile) {
-    content.push(rect(pad, height - 122, share ? 597 : 690, 1, "#456270"));
+    content.push(rect(pad, height - 122, share ? 610 : 720, 1, "#456270"));
     content.push(
-      mono(pad, height - 88, "4096 × 4096    /    6 STEPS    /    2 DIES", share ? 20 : 22, "#e4f1f6"),
+      mono(pad, height - 88, "4096 × 4096   /   6 STEPS   /   2 DIES   /   5 PRS", share ? 19 : 21, "#e4f1f6"),
     );
   }
   const edge = 32,
@@ -148,13 +154,17 @@ function banner(width, height, kind) {
     content,
   );
 }
+
 for (const [name, w, h] of [
   ["header", 1472, 540],
   ["share", 1280, 640],
   ["profile", 1344, 322],
 ]) {
   const svg = await satori(banner(w, h, name), { width: w, height: h, fonts });
-  const bytes = new Resvg(svg, { font: { loadSystemFonts: false } }).render().asPng();
+  const raw = new Resvg(svg, { font: { loadSystemFonts: false } }).render().asPng();
+  const bytes = await sharp(raw)
+    .png({ compressionLevel: 9, palette: true, quality: 92 })
+    .toBuffer();
   if (name === "share" && bytes.length >= 1000000) throw new Error("Preview is over GitHub’s file limit");
   write(`public/${name}.png`, bytes);
   console.log(name, w, h, bytes.length);

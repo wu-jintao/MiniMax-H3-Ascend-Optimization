@@ -1,36 +1,43 @@
 ---
-import { repo, contest, translate } from "../lib";
+import { repo, contest, compliantEvolution, translate } from "../lib";
 import Arrow from "./Arrow.astro";
 import runs from "../../../benchmarks/contest.json";
 const { zh } = Astro.props;
 const t = translate(zh);
-const top = Math.max(...runs.map((r) => r.seconds));
+const topOfficial = Math.max(...runs.map((r) => r.seconds));
+const topCompliant = Math.max(...compliantEvolution.map((r) => r.seconds));
 const notes = [
   t("One tile per decoder call", "每次只解码一块"),
   t("Eight tiles per decoder call", "每次解码八块"),
   t("Custom kernels and TP2 overlap", "自定义算子与双芯并行"),
   t("Revised data movement and splits", "调整搬运和分列策略"),
 ];
+const precisionPills = [
+  t("Zero INT8 / FP8 / INT4 / HF32", "零低比特量化（无 INT8/FP8/INT4/HF32）"),
+  t("Dense BF16 weights & GEMMs", "全稠密 BF16 权重与 GEMM"),
+  t("FP32 softmax · FA V11a internal FP16 P×V", "FP32 Softmax · FA V11a 内部 FP16 P×V"),
+  t("Live per-step TokenRefiner (SINGLE_REFINER=0)", "每步真实 TokenRefiner（合规无跳步）"),
+];
 ---
 
 <section id="results" class="chapter wrap">
   <div class="kicker">
     <span>01</span>
-    {t("Team results", "团队成绩")}
+    {t("Team results & compliance", "成绩演进与合规口径")}
   </div>
   <div class="two">
     <div>
-      <h2>{t("What changed across four entries?", "四次提交，耗时如何变化？")}</h2>
+      <h2>{t("Cutting 15 × 4K images in half", "从 454 秒到 202 秒的演进")}</h2>
       <p>
         {t(
-          "Each entry generated 15 images at 4096 × 4096 with six denoising steps. T15 measures the whole timed batch after warm-up. We kept the same official weights.",
-          "每次正式评测都使用官方权重，完成 6 步去噪，输出 15 张 4096 × 4096 的图片。T15 记录预热后整批请求的总耗时。",
+          "Every run uses official MiniMax-H3-Image weights, six denoising steps, and 4096 × 4096 PNG output. T15 measures the full 15-request timed batch after warm-up under concurrency 5.",
+          "每次评测均使用官方 MiniMax-H3-Image 权重、6 步去噪、输出 4096 × 4096 PNG。T15 记录预热后 5 并发整批 15 张请求的总墙钟耗时。",
         )}
       </p>
       <p>
         {t(
-          "Wave15A was our fastest submission. The next version shaved 0.53 s off a development run but took 3.07 s longer in the official evaluation. We publish the faster measured release.",
-          "Wave15A 取得了我们最好的正式成绩。下一版在开发测试中省下 0.53 秒，正式评测却多用 3.07 秒。因此，这里公开 Wave15A。",
+          "This repository distributes Wave 15A (200.906 s official) with offline-verifiable records. In subsequent iterations (Wave 18 → Wave 22), we enforced strict per-step TokenRefiner execution (H3_NPU_SINGLE_REFINER=0) and integrated cross-die SDMA IPC + POSIX SHM rings: achieving 202.13 s official PASS (66.3116) and 202.734 s local wall clock (1.47× vs B8, 2.24× vs 8c) while cutting host RSS by 9.48 GiB.",
+          "本仓库发布可离线复算的 Wave 15A 源码（官方 200.906 s）。在后续 Wave 18 → Wave 22 演进中，团队关闭跨步条件复用（严格执行每步 TokenRefiner）并引入跨芯 SDMA IPC 与共享内存环：取得官方严格合规 PASS 202.13 s（66.3116 分），本地同口径 202.734 s（较 B8 1.47×、较 8c 2.24×），宿主机 RSS 降低 9.48 GiB。",
         )}
       </p>
       <a class="inline" href={contest}>
@@ -39,8 +46,8 @@ const notes = [
     </div>
     <figure class="run-chart">
       <figcaption>
-        <strong>{t("Time for 15 images", "生成 15 张图的总耗时")}</strong>
-        <span class="mono">{t("SECONDS  ↓", "秒  ↓")}</span>
+        <strong>{t("Official contest entries (verify.py)", "四次官方发布记录（verify.py 可复算）")}</strong>
+        <span class="mono">{t("SECONDS ↓", "秒 ↓")}</span>
       </figcaption>
       {runs.map((r, i) => (
         <div class:list={["entry", { won: r.version === "Wave15A" }]}>
@@ -50,16 +57,54 @@ const notes = [
             <strong>{r.seconds.toFixed(3)}</strong>
           </div>
           <div class="track" aria-hidden="true">
-            <i style={"width:" + (r.seconds / top) * 100 + "%"}></i>
+            <i style={"width:" + (r.seconds / topOfficial) * 100 + "%"}></i>
           </div>
         </div>
       ))}
       <div class="footline">
-        <span>{t("One official run per version", "各版一次正式结果")}</span>
+        <span>{t("Verified against benchmarks/contest.json", "与 benchmarks/contest.json 严格一致")}</span>
         <a href={repo + "/blob/main/benchmarks/contest.json"}>
           JSON <Arrow angle={-45} />
         </a>
       </div>
     </figure>
+  </div>
+
+  <div class="evolution-card">
+    <div class="evo-head">
+      <div>
+        <div class="mono evo-kicker">{t("MATCHED 15 × 4K WALL CLOCK · STRICT COMPLIANCE", "同口径 15 × 4K 墙钟 · 严格合规演进")}</div>
+        <h3>{t("From 8c baseline to Wave 22 SDMA_0AIV", "从 8c 初始基线到 Wave 22 SDMA_0AIV")}</h3>
+      </div>
+      <div class="evo-stat">
+        <span class="mono">{t("HOST RSS SAVED", "宿主机内存节省")}</span>
+        <strong>30.71 → 21.23 GiB</strong>
+      </div>
+    </div>
+    <div class="evo-grid">
+      {compliantEvolution.map((row) => (
+        <div class:list={["evo-row", { highlight: row.highlight }]}>
+          <div class="evo-top">
+            <div>
+              <b>{t(row.labelEn, row.labelZh)}</b>
+              <span class="evo-note">{t(row.noteEn, row.noteZh)}</span>
+            </div>
+            <div class="evo-nums">
+              <span class="evo-pill mono">{t(row.badgeEn, row.badgeZh)}</span>
+              <strong>{row.seconds.toFixed(2)} s</strong>
+              <em class="mono">{row.speedupVsB8}</em>
+            </div>
+          </div>
+          <div class="track" aria-hidden="true">
+            <i style={"width:" + (row.seconds / topCompliant) * 100 + "%"}></i>
+          </div>
+        </div>
+      ))}
+    </div>
+    <div class="precision-strip" aria-label={t("Numerical precision discipline", "数值精度与合规声明")}>
+      {precisionPills.map((pill) => (
+        <span class="pill mono">{pill}</span>
+      ))}
+    </div>
   </div>
 </section>

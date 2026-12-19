@@ -1,9 +1,11 @@
 ---
-import { base, repo, owner, translate, pr } from "../lib";
+import { base, repo, owner, coauthor, upstreamPRs, translate } from "../lib";
 import Hero from "../components/Hero.astro";
 import Results from "../components/Results.astro";
+import Gallery from "../components/Gallery.astro";
 import Kernels from "../components/Kernels.astro";
 import Decode from "../components/Decode.astro";
+import UpstreamPRs from "../components/UpstreamPRs.astro";
 import Arrow from "../components/Arrow.astro";
 import "@fontsource-variable/space-grotesk";
 import "@fontsource-variable/manrope";
@@ -14,10 +16,10 @@ export function getStaticPaths() {
 }
 const zh = Astro.params.lang === "zh";
 const t = translate(zh);
-const title = t("MiniMax-H3 on Ascend A3 · 4K inference", "MiniMax-H3 昇腾 A3 双芯 4K 推理优化");
+const title = t("MiniMax-H3 on Ascend A3 · 4K inference & 5 Upstream PRs", "MiniMax-H3 昇腾 A3 双芯 4K 推理优化与 5 项开源 PR");
 const description = t(
-  "Explore eight Ascend C kernels, measured TP2 overlap and a separate 4K VAE assembly improvement for vLLM-Omni.",
-  "八个 Ascend C 算子，双芯计算通信重叠实测，以及独立提交给 vLLM-Omni 的 4K VAE 拼接优化。",
+  "Real Ascend Atlas 800I A3 4K MiniMax-H3-Image outputs, interactive before/after comparator, eight Ascend C kernels, 441-tile VAE inspector, and five upstream PRs across vLLM-Omni and Ascend/model-agent.",
+  "昇腾 Atlas 800I A3 真实 4K MiniMax-H3-Image 直出对照、8 个 Ascend C 算子剖析、441 图块 VAE 实景接缝检视，以及团队提交给 vLLM-Omni 与 Ascend/model-agent 的 5 项上游开源 PR。",
 );
 const url = (suffix: string) => new URL(base + suffix, Astro.site).href;
 const command = "git clone " + repo + ".git\ncd MiniMax-H3-Ascend-Optimization\npython3 tools/verify.py";
@@ -52,21 +54,23 @@ const command = "git clone " + repo + ".git\ncd MiniMax-H3-Ascend-Optimization\n
     <Hero zh={zh} />
     <main>
       <Results zh={zh} />
+      <Gallery zh={zh} />
       <Kernels zh={zh} />
       <Decode zh={zh} />
-      <div class="dark">
+      <UpstreamPRs zh={zh} />
+      <div class="dark reproduce-band">
         <section class="chapter wrap" id="reproduce">
           <div class="kicker">
-            <span>04</span>
-            {t("Reproduce", "复现")}
+            <span>06</span>
+            {t("Reproduce", "本地复现")}
           </div>
           <div class="two">
             <div>
               <h2>{t("Check the numbers locally", "在本地复算数据")}</h2>
               <p>
                 {t(
-                  "Python and Git are enough to check the source files, compare timing records and recalculate medians. Running the model requires a provisioned Ascend environment and separately licensed weights.",
-                  "使用 Python 和 Git 即可检查源文件、复核计时并重算中位数。运行模型另需昇腾环境与按许可获取的权重。",
+                  "Python and Git are enough to verify all 39 Wave 15A source files, check SHA-256 digests, and recalculate paired TP2 and VAE medians. Running inference requires an Ascend A3 environment and separately licensed model weights.",
+                  "仅需 Python 和 Git 即可校验全部 39 个 Wave 15A 源码文件、核对 SHA-256 摘要并重算 TP2 与 VAE 中位数。端到端运行另需昇腾 A3 环境与按协议获取的模型权重。",
                 )}
               </p>
               <a class="inline" href={repo + "/blob/main/guide/" + t("RUNNING.md", "RUNNING.zh-CN.md")}>
@@ -91,20 +95,30 @@ const command = "git clone " + repo + ".git\ncd MiniMax-H3-Ascend-Optimization\n
           </div>
         </section>
         <footer class="wrap">
-          <div>
-            <b>MiniMax-H3 / Ascend</b>
-            <span>{t("Team implementation with Thebearcoding", "团队实现 · 与 Thebearcoding 协作")}</span>
+          <div class="foot-brand">
+            <b>MiniMax-H3 / Ascend A3</b>
+            <span>
+              {t(
+                "Joint team showcase by wu-jintao & Thebearcoding · Real outputs under MiniMax-H3-Image Community License",
+                "团队联合展示（wu-jintao & Thebearcoding）· 实拍图像遵循 MiniMax-H3-Image 社区许可协议",
+              )}
+            </span>
           </div>
-          <div>
-            <a href={owner}>
+          <div class="foot-links">
+            <a href={owner} target="_blank" rel="noopener noreferrer">
               wu-jintao <Arrow angle={-45} />
             </a>
-            <a href={repo}>
-              {t("Source", "源码")} <Arrow angle={-45} />
+            <a href={coauthor} target="_blank" rel="noopener noreferrer">
+              Thebearcoding <Arrow angle={-45} />
             </a>
-            <a href={pr}>
-              PR #12464 <Arrow angle={-45} />
+            <a href={repo} target="_blank" rel="noopener noreferrer">
+              {t("Repo", "源码仓")} <Arrow angle={-45} />
             </a>
+            {upstreamPRs.map((item) => (
+              <a href={item.url} target="_blank" rel="noopener noreferrer">
+                {item.repoName.includes("model-agent") ? "Skill " + item.number : "PR " + item.number} <Arrow angle={-45} />
+              </a>
+            ))}
           </div>
         </footer>
       </div>
