@@ -3,17 +3,17 @@ import { base, translate } from "../lib";
 const t = translate(Astro.props.zh);
 const options = [
   ["layout", t("Tile footprint", "定位图块")],
-  ["seams", t("Seams", "接缝放大")],
+  ["seams", t("Seams (4K zoom)", "接缝放大")],
   ["ranks", t("Rank assignment", "双芯分工")],
 ];
 const descriptions = [
   t(
-    "Each 256 px tile starts 192 px after its neighbor. Select a tile or drag the slider to find its origin.",
-    "每块宽 256 像素，相邻起点相距 192 像素。点选图块或拖动滑块，查看它的起点。",
+    "Each 256 px tile starts 192 px after its neighbor over the real 4096 × 4096 A3 output. Click any tile or drag the slider to inspect its origin.",
+    "在真实 4096 × 4096 昇腾直出图上，每块宽 256 像素、相邻起点相距 192 像素。点选图块或拖动滑块查看坐标。",
   ),
   t(
-    "The tinted strips overlap by 64 px. In the corner, the decoder blends vertically first, then uses the original left edge.",
-    "高亮部分为 64 像素重叠区。接缝交叉处先做纵向混合，再用左邻图块保留的原始边条做横向混合。",
+    "The tinted strips overlap by 64 px on the real 4K pixels. In the coral corner, the decoder blends vertically first, then uses the preserved original left edge.",
+    "高亮部分为真实 4K 像素上的 64 像素重叠区。橙色交叉角先做纵向混合，再用保留的左邻原始边条完成横向混合。",
   ),
   t(
     "Rank 0 decodes 221 tiles. Rank 1 decodes 220 and pads one slot for the gather. Assembly restores spatial order and drops the padding.",
@@ -28,29 +28,37 @@ const descriptions = [
       id="tiles"
       viewBox="0 0 4096 4096"
       role="img"
-      aria-label={t("Interactive 21 by 21 tile diagram", "21 行 21 列的交互式分块示意图")}
+      aria-label={t("Interactive 21 by 21 tile diagram over real 4K A3 output", "基于真实 4K 昇腾直出图的 21 × 21 交互式分块图")}
     >
       <defs>
         <pattern id="patches" width="192" height="192" patternUnits="userSpaceOnUse">
-          <path d="M0 0H192V192" fill="none" stroke="white" stroke-width="9" opacity=".76" />
+          <path d="M0 0H192V192" fill="none" stroke="white" stroke-width="9" opacity=".68" />
         </pattern>
         <pattern id="owners" width="384" height="384" patternUnits="userSpaceOnUse">
-          <rect width="384" height="384" fill="#228879" />
-          <path d="M192 0h192v192H192Z M0 192h192v192H0Z" fill="#244260" />
+          <rect width="384" height="384" fill="#228879" fill-opacity=".68" />
+          <path d="M192 0h192v192H192Z M0 192h192v192H0Z" fill="#0d2b44" fill-opacity=".72" />
         </pattern>
         <pattern id="overlap" width="192" height="192" patternUnits="userSpaceOnUse">
-          <path d="M0 0h64v192H0Z M64 0h128v64H64Z" fill="#9afee8" opacity=".28" />
-          <rect width="64" height="64" fill="#ff9164" opacity=".64" />
+          <path d="M0 0h64v192H0Z M64 0h128v64H64Z" fill="#79f6d5" opacity=".26" />
+          <rect width="64" height="64" fill="#ff875c" opacity=".58" />
           <path
             d="M0 0H192V192H0Z M64 0V192M0 64H192"
             fill="none"
             stroke="white"
-            stroke-width="1.7"
+            stroke-width="2"
             opacity=".88"
           />
         </pattern>
       </defs>
-      <image href={base + "art/tide.webp"} width="4096" height="4096" preserveAspectRatio="none" />
+      <image
+        id="tile-photo"
+        href={base + "gallery/zh4k-002-reef-1600.webp"}
+        data-src-0={base + "gallery/zh4k-001-street-1600.webp"}
+        data-src-1={base + "gallery/zh4k-002-reef-1600.webp"}
+        width="4096"
+        height="4096"
+        preserveAspectRatio="none"
+      />
       <g class="tile-base">
         <rect width="3840" height="3840" fill="url(#patches)" />
         <path d="M3840 0V4096M0 3840H4096" stroke="white" opacity=".7" stroke-width="5" />
@@ -82,8 +90,8 @@ const descriptions = [
               (n + 1) * 192 +
               " 4032h64v64h-64Z"
             }
-            fill="#9afee8"
-            opacity=".28"
+            fill="#79f6d5"
+            opacity=".26"
           />
         ))}
       </g>
@@ -94,13 +102,13 @@ const descriptions = [
         width="256"
         height="256"
         fill="#ffbd79"
-        fill-opacity=".32"
+        fill-opacity=".3"
         stroke="#fff"
         stroke-width="4"
         vector-effect="non-scaling-stroke"
       />
     </svg>
-    <span class="diagram-label mono">{t("Diagram", "示意图")} · 21 × 21</span>
+    <span class="diagram-label mono">{t("Real 4K A3 PNG", "真实 4K 直出图")} · 21 × 21</span>
   </div>
   <div class="modes" role="group" aria-label={t("Tile study", "图块演示")}>
     {options.map(([key, label], i) => (
@@ -147,7 +155,8 @@ const descriptions = [
     padding: 5px 10px;
     border-radius: 4px;
     color: white;
-    background: #081f2dd9;
+    background: #061d2ce6;
+    border: 1px solid #ffffff26;
     pointer-events: none;
   }
   .tile-seams,
@@ -161,8 +170,8 @@ const descriptions = [
     display: inline;
   }
   [data-mode="ranks"] #target {
-    fill: #ff9164;
-    fill-opacity: 1;
+    fill: #ff875c;
+    fill-opacity: 0.85;
   }
   .coordinate {
     display: flex;

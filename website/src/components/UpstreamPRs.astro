@@ -1,0 +1,101 @@
+---
+import { upstreamPRs, translate } from "../lib";
+import Arrow from "./Arrow.astro";
+const { zh } = Astro.props;
+const t = translate(zh);
+const pipelineStages = upstreamPRs.slice(0, 4);
+const skillPR = upstreamPRs[4];
+---
+
+<div class="dark upstream-band">
+  <section id="upstream" class="chapter wrap">
+    <div class="kicker">
+      <span>05</span>
+      {t("Open-source community PRs", "团队开源社区贡献")} <i>/</i> 5 PRs
+    </div>
+    <div class="section-head">
+      <h2>{t("Every stage, contributed upstream", "全链路五个阶段，五项零撞车上游 PR")}</h2>
+      <p>
+        {t(
+          "Instead of keeping competition wins locked inside a private fork, wu-jintao and Thebearcoding decomposed our Ascend A3 optimizations into five clean, non-overlapping PRs spanning text encoding, cross-die interconnect, 4K VAE assembly, host IPC, and reusable Ascend skills.",
+          "没有把竞赛优化锁在私有分支里：wu-jintao 与 Thebearcoding 将昇腾 A3 调优拆解为 5 项零冲突上游 PR，完整覆盖文本预编码、跨芯互联、4K VAE 拼接、宿主机共享内存环与可复用昇腾调优 Skill。",
+        )}
+      </p>
+    </div>
+
+    <div class="pipeline-rail" role="navigation" aria-label={t("Jump to pipeline PR", "按推理阶段跳转 PR")}>
+      {pipelineStages.map((item, idx) => (
+        <>
+          <a class="stage-node" href={"#" + item.id}>
+            <span class="mono stage-num">{item.stageNum}</span>
+            <b>{t(item.stageEn, item.stageZh)}</b>
+            <em class="mono">{item.number} · {item.headlineMetric}</em>
+          </a>
+          {idx < pipelineStages.length - 1 && (
+            <span class="stage-arrow" aria-hidden="true">→</span>
+          )}
+        </>
+      ))}
+    </div>
+    <a class="foundation-bar" href={"#" + skillPR.id}>
+      <span class="mono">{skillPR.stageNum} · {t("FOUNDATION", "全栈沉淀")}</span>
+      <b>{t(skillPR.titleEn, skillPR.titleZh)}</b>
+      <em class="mono">{skillPR.repoName} {skillPR.number} · {skillPR.headlineMetric} Tier 1</em>
+    </a>
+
+    <div class="pr-grid">
+      {upstreamPRs.map((item) => (
+        <article id={item.id} class:list={["pr-card", { featured: item.featured }]}>
+          <div class="pr-top">
+            <div class="pr-meta">
+              <span class="mono pr-stage">{item.stageNum} · {t(item.stageEn, item.stageZh)}</span>
+              <span class="mono pr-repo">{item.repoName}</span>
+            </div>
+            <a class="pr-link mono" href={item.url} target="_blank" rel="noopener noreferrer">
+              {item.number} <Arrow angle={-45} />
+            </a>
+          </div>
+
+          <h3>
+            <a href={item.url} target="_blank" rel="noopener noreferrer">
+              {t(item.titleEn, item.titleZh)}
+            </a>
+          </h3>
+
+          <div class="pr-metric-box">
+            <div class="pr-big">{item.headlineMetric}</div>
+            <div>
+              <div class="pr-unit">{t(item.headlineUnitEn, item.headlineUnitZh)}</div>
+              <div class="pr-sub mono">{t(item.subMetricEn, item.subMetricZh)}</div>
+            </div>
+          </div>
+
+          <p class="pr-desc">{t(item.summaryEn, item.summaryZh)}</p>
+
+          <div class="pr-badges">
+            {(zh ? item.badgesZh : item.badgesEn).map((b, bi) => (
+              <span class:list={["pr-badge", "mono", { mint: bi === 0 || bi === 1 }]}>{b}</span>
+            ))}
+          </div>
+
+          <div class="pr-foot">
+            <span class="mono">
+              <a href={item.authorUrl} target="_blank" rel="noopener noreferrer">@{item.author}</a>
+              {" · "}@{item.commit}
+            </span>
+            <a class="pr-cta" href={item.url} target="_blank" rel="noopener noreferrer">
+              {t("Inspect PR", "查看 PR 详情")} <Arrow angle={-45} />
+            </a>
+          </div>
+        </article>
+      ))}
+    </div>
+
+    <p class="pr-status-note mono">
+      {t(
+        "Live PR statuses & exact-head Atlas 800I A3 measurements verified as of 2026-12-19. Every PR is independently testable, zero-conflict, and open for upstream maintainer review.",
+        "全部 PR 状态与精确头 Atlas 800I A3 实测数据核验截至 2026-12-19；5 项 PR 均无合并冲突、可独立测试并通过自动化审查，持续跟进上游维护者合入。",
+      )}
+    </p>
+  </section>
+</div>

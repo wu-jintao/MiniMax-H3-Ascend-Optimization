@@ -1,15 +1,11 @@
 ---
-import { base, repo, pr, translate } from "../lib";
+import { base, repo, heroSlides, translate } from "../lib";
 import Arrow from "./Arrow.astro";
 import runs from "../../../benchmarks/contest.json";
 import measurements from "../../../benchmarks/summary.json";
 const { zh } = Astro.props;
 const t = translate(zh);
 const best = runs.find((x) => x.version === measurements.fastest)!;
-const slides = [
-  { src: base + "art/tide.webp", name: t("Tidal mesh", "潮汐曲面") },
-  { src: base + "art/dusk.webp", name: t("Sunset ridges", "暮色山脊") },
-];
 ---
 
 <div class="surface">
@@ -19,10 +15,11 @@ const slides = [
       H3<span>/</span>Ascend
     </a>
     <nav aria-label={t("On this page", "页内导航")}>
-      <a href="#results">{t("Results", "正式成绩")}</a>
+      <a href="#results">{t("Results", "成绩演进")}</a>
+      <a href="#gallery">{t("4K Gallery", "实拍画廊")}</a>
       <a href="#kernels">{t("Kernels", "算子剖析")}</a>
-      <a href="#vae">{t("VAE study", "VAE 实验")}</a>
-      <a href="#reproduce">{t("Reproduce", "复现")}</a>
+      <a href="#vae">{t("VAE", "VAE 分块")}</a>
+      <a href="#upstream">{t("5 PRs", "开源 PR")}</a>
     </nav>
     <div class="head-actions">
       <a class="language" href={base + (zh ? "" : "zh/")} lang={zh ? "en" : "zh-CN"}>
@@ -38,10 +35,10 @@ const slides = [
   </header>
   <div class="hero">
     <div class="scene">
-      {slides.map(({ src, name }, i) => (
+      {heroSlides.map((slide, i) => (
         <img
-          src={src}
-          alt={name}
+          src={base + slide.src}
+          alt={t(slide.nameEn, slide.nameZh)}
           class:list={["photo", { chosen: i === 0 }]}
           aria-hidden={i !== 0 ? "true" : "false"}
           width="1600"
@@ -55,13 +52,15 @@ const slides = [
         <i />
         <i />
         <b />
+        <span class="reticle-tag mono">4096² · A3</span>
       </div>
     </div>
     <div class="wrap hero-content">
       <div class="eyebrow">
         <span class="signal" />
         {t("4K IMAGE INFERENCE", "4K 图像推理")}
-        <span class="division">/</span> WAVE 15A
+        <span class="division">/</span>
+        {t("ATLAS 800I A3 · 2 DIES", "昇腾 A3 双芯")}
       </div>
       <h1>
         MiniMax-H3
@@ -70,65 +69,75 @@ const slides = [
       </h1>
       <p>
         {t(
-          "How our team cut the time for 15 images from 297.71 to 200.91 seconds across two Ascend dies.",
-          "在昇腾 A3 双芯上，我们把生成 15 张 4K 图片的总耗时从 297.71 秒缩短到 200.91 秒。",
+          "From 454.04 s (8c) and 297.32 s (B8) down to 200.91 s (Wave 15A) and 202.13 s strictly compliant (Wave 18) for 15 × 4K images—backed by real A3 outputs and five upstream PRs.",
+          "15 张 4096 × 4096 真机推理总耗时从 454.04 s（8c）与 297.32 s（B8）压低至 200.91 s（Wave 15A）与 202.13 s 严格合规版（Wave 18），并沉淀为 5 项开源上游 PR。",
         )}
       </p>
       <div class="actions">
-        <a href="#kernels" class="button">
-          {t("Explore the kernels", "看算子实现")} <Arrow angle={90} />
+        <a href="#upstream" class="button">
+          {t("Explore 5 upstream PRs", "查看 5 项开源 PR")} <Arrow angle={90} />
         </a>
-        <a class="text-link" href={pr}>
-          {t("vLLM-Omni PR", "上游 PR")} #12464 <Arrow angle={-45} />
+        <a class="text-link" href="#gallery">
+          {t("Compare real 4K outputs", "对比真实 4K 图像")} <Arrow angle={90} />
         </a>
       </div>
     </div>
     <div class="art-bar wrap">
       <div class="slide-switch">
         <div class="scene-text" aria-live="polite">
-          {slides.map(({ name, src }, i) => (
+          {heroSlides.map((slide, i) => (
             <span data-shot={i} hidden={i !== 0}>
-              <strong>{name}</strong> · {t("Illustration", "程序绘图")}
+              <strong>{t(slide.nameEn, slide.nameZh)}</strong>
+              <span class="shot-sep"> · </span>
+              {t(slide.tagEn, slide.tagZh)}
+              <small class="mono shot-meta"> · {slide.meta}</small>
             </span>
           ))}
         </div>
-        {slides.map(({ name, src }, i) => (
-          <button
-            type="button"
-            data-scene={i}
-            title={name}
-            aria-label={name}
-            aria-pressed={i === 0 ? "true" : "false"}
-          >
-            <img loading="lazy" width="42" height="42" src={src} alt="" />
-          </button>
-        ))}
+        <div class="shot-thumbs" role="group" aria-label={t("Switch real A3 hero image", "切换昇腾 A3 实拍主图")}>
+          {heroSlides.map((slide, i) => (
+            <button
+              type="button"
+              data-scene={i}
+              title={t(slide.nameEn, slide.nameZh)}
+              aria-label={t(slide.nameEn, slide.nameZh)}
+              aria-pressed={i === 0 ? "true" : "false"}
+            >
+              <img loading="lazy" width="44" height="44" src={base + slide.src} alt="" />
+            </button>
+          ))}
+        </div>
       </div>
     </div>
   </div>
   <div class="summary-band">
     <dl class="wrap summary">
       <div>
-        <dt>{t("Official time · 15 images", "正式耗时 · 15 张")}</dt>
+        <dt>{t("Official time · 15 × 4K", "正式耗时 · 15 张 4K")}</dt>
         <dd>
           {best.seconds.toFixed(3)}
           <small> s</small>
         </dd>
+        <span class="kpi-sub mono">{t("202.13 s compliant (Wave 18)", "202.13 s 严格合规 (Wave 18)")}</span>
       </div>
       <div>
-        <dt>{t("Time saved vs. B8", "相对 B8 降时")}</dt>
+        <dt>{t("Matched wall speedup", "同口径墙钟加速")}</dt>
         <dd>
-          {measurements.b8_to_fastest_pct.toFixed(2)}
-          <small>%</small>
+          1.47<small>×</small>
         </dd>
+        <span class="kpi-sub mono">{t("−32.52% vs B8 · 2.24× vs 8c", "较 B8 −32.52% · 较 8c 2.24×")}</span>
       </div>
       <div>
-        <dt>{t("Team score", "团队正式得分")}</dt>
-        <dd>{best.score}</dd>
+        <dt>{t("Team official score", "团队正式得分")}</dt>
+        <dd>{best.score.toFixed(4)}</dd>
+        <span class="kpi-sub mono">{t("66.3116 compliant PASS · 0 err", "66.3116 合规 PASS · 0 错")}</span>
       </div>
       <div>
-        <dt>{t("Official CLIP · 10 samples", "官方 CLIP · 10 题")}</dt>
-        <dd>{best.clip_mean.toFixed(5)}</dd>
+        <dt>{t("Upstream community PRs", "开源社区贡献")}</dt>
+        <dd>
+          5<small> PRs</small>
+        </dd>
+        <span class="kpi-sub mono">{t("4 × vLLM-Omni · 1 × model-agent", "4 × vLLM-Omni · 1 × model-agent")}</span>
       </div>
     </dl>
   </div>

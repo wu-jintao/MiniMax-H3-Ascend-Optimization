@@ -1,0 +1,217 @@
+---
+import { base, compareSuites, translate } from "../lib";
+const { zh } = Astro.props;
+const t = translate(zh);
+const defaultSuite = compareSuites[0];
+const defaultItem = defaultSuite.items[0];
+---
+
+<div class="gallery-band">
+  <section id="gallery" class="chapter wrap">
+    <div class="kicker">
+      <span>02</span>
+      {t("Real Ascend A3 outputs", "真机实拍与画质对照")}
+    </div>
+    <div class="section-head">
+      <h2>{t("Drag to inspect before & after", "拖动对比优化前后的真实产出")}</h2>
+      <p>
+        {t(
+          "Every image below was generated on Huawei Ascend Atlas 800I A3 with identical prompts and CPU seeds. Switch suites to inspect 4K B8 vs Wave 22 or PR #12456 StreamPreEncode OFF vs ON.",
+          "以下图像均由华为昇腾 Atlas 800I A3 在完全相同的提示词与 CPU 种子下真机生成。切换下方评测套件，可逐图拖动对比 4K B8 与 Wave 22，或 PR #12456 流式预编码开关前后差异。",
+        )}
+      </p>
+    </div>
+
+    <div class="suite-bar">
+      <div class="suite-tabs" role="tablist" aria-label={t("Comparison suite", "对比套件")}>
+        {compareSuites.map((s, i) => (
+          <button
+            type="button"
+            role="tab"
+            data-suite={s.id}
+            aria-selected={i === 0 ? "true" : "false"}
+            aria-pressed={i === 0 ? "true" : "false"}
+          >
+            {t(s.tabEn, s.tabZh)}
+          </button>
+        ))}
+      </div>
+      <div class="suite-hint mono">
+        {t("DRAG HANDLE OR USE SLIDER · ZERO SYNTHETIC ART", "拖动中线或滑块对比 · 100% 昇腾真机生成")}
+      </div>
+    </div>
+
+    {compareSuites.map((suite, si) => (
+      <div class="suite-panel" data-suite-panel={suite.id} hidden={si !== 0}>
+        <p class="suite-summary">{t(suite.summaryEn, suite.summaryZh)}</p>
+        <div class="compare-layout">
+          <div class="stage-col">
+            <div
+              class="compare-stage"
+              data-compare-stage={suite.id}
+              style="--pos: 50%;"
+            >
+              <img
+                class="cmp-img cmp-after"
+                data-cmp-after
+                src={base + suite.items[0].afterSrc}
+                alt={t(suite.afterLabelEn, suite.afterLabelZh) + " — " + t(suite.items[0].titleEn, suite.items[0].titleZh)}
+                width="512"
+                height="512"
+              />
+              <div class="cmp-clip" data-cmp-clip>
+                <img
+                  class="cmp-img cmp-before"
+                  data-cmp-before
+                  src={base + suite.items[0].beforeSrc}
+                  alt={t(suite.beforeLabelEn, suite.beforeLabelZh) + " — " + t(suite.items[0].titleEn, suite.items[0].titleZh)}
+                  width="512"
+                  height="512"
+                />
+              </div>
+              <div class="cmp-divider" aria-hidden="true">
+                <div class="cmp-knob">
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                    <path d="M5.5 4 2 8l3.5 4M10.5 4 14 8l-3.5 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </div>
+              </div>
+              <span class="cmp-tag cmp-tag-left mono">{t(suite.beforeLabelEn, suite.beforeLabelZh)}</span>
+              <span class="cmp-tag cmp-tag-right mono">{t(suite.afterLabelEn, suite.afterLabelZh)}</span>
+              <input
+                class="cmp-range"
+                type="range"
+                min="0"
+                max="100"
+                value="50"
+                aria-label={t("Split comparison position", "调整前后对比分割位置")}
+              />
+            </div>
+
+            <div class="filmstrip" role="group" aria-label={t("Select generated scene", "选择生成场景")}>
+              {suite.items.map((item, idx) => (
+                <button
+                  type="button"
+                  class="thumb-btn"
+                  data-scene-pick={idx}
+                  data-before={base + item.beforeSrc}
+                  data-after={base + item.afterSrc}
+                  data-before-alt={t(suite.beforeLabelEn, suite.beforeLabelZh) + " — " + t(item.titleEn, item.titleZh)}
+                  data-after-alt={t(suite.afterLabelEn, suite.afterLabelZh) + " — " + t(item.titleEn, item.titleZh)}
+                  aria-pressed={idx === 0 ? "true" : "false"}
+                >
+                  <img loading="lazy" src={base + item.afterSrc} alt={t(item.titleEn, item.titleZh)} width="120" height="120" />
+                  <span>{t(item.titleEn, item.titleZh)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div class="meta-col" aria-live="polite">
+            {suite.items.map((item, idx) => (
+              <div class="scene-card" data-scene-card={idx} hidden={idx !== 0}>
+                <div class="scene-card-head">
+                  <span class="mono scene-id">{item.id}</span>
+                  <span class="mono scene-seed">SEED {item.seed}</span>
+                </div>
+                <h3>{t(item.titleEn, item.titleZh)}</h3>
+                <dl class="metric-list">
+                  {(zh ? item.metricsZh : item.metricsEn).map((m) => (
+                    <div>
+                      <dt>{m.label}</dt>
+                      <dd class:list={{ equal: m.accent }}>{m.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+                <div class="prompt-box">
+                  <span class="mono">{t("EXACT EVALUATION PROMPT", "评测原题提示词")}</span>
+                  <p lang="zh-CN">{item.prompt}</p>
+                </div>
+                <p class="proxy-note">
+                  {t(
+                    "Scored with OFA-Sys/chinese-clip-vit-large-patch14 on 512 px thumbnails (52-token truncation). Composition, lighting, and fine textures remain tightly aligned across identical CPU seeds.",
+                    "使用 OFA-Sys/chinese-clip-vit-large-patch14 在 512 px 缩略图上评定（52 token 截断）。同种子下构图、光影与细节纹理高度一致。",
+                  )}
+                </p>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    ))}
+  </section>
+</div>
+
+<script>
+  // Suite tab switching
+  const suiteBtns = document.querySelectorAll<HTMLButtonElement>("[data-suite]");
+  const suitePanels = document.querySelectorAll<HTMLElement>("[data-suite-panel]");
+  suiteBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.suite;
+      suiteBtns.forEach((b) => {
+        const active = b.dataset.suite === target;
+        b.setAttribute("aria-selected", String(active));
+        b.setAttribute("aria-pressed", String(active));
+      });
+      suitePanels.forEach((p) => {
+        p.hidden = p.dataset.suitePanel !== target;
+      });
+    });
+  });
+
+  // Per-suite split comparator & thumbnail selector
+  suitePanels.forEach((panel) => {
+    const stage = panel.querySelector<HTMLElement>("[data-compare-stage]");
+    const range = panel.querySelector<HTMLInputElement>(".cmp-range");
+    const beforeImg = panel.querySelector<HTMLImageElement>("[data-cmp-before]");
+    const afterImg = panel.querySelector<HTMLImageElement>("[data-cmp-after]");
+    const thumbs = panel.querySelectorAll<HTMLButtonElement>("[data-scene-pick]");
+    const cards = panel.querySelectorAll<HTMLElement>("[data-scene-card]");
+
+    if (stage && range) {
+      const sync = (val: number) => {
+        const clamped = Math.max(0, Math.min(100, val));
+        stage.style.setProperty("--pos", clamped + "%");
+        range.value = String(Math.round(clamped));
+      };
+      range.addEventListener("input", () => sync(Number(range.value)));
+
+      let dragging = false;
+      const updateFromPointer = (clientX: number) => {
+        const rect = stage.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        sync(((clientX - rect.left) / rect.width) * 100);
+      };
+      stage.addEventListener("pointerdown", (e) => {
+        if (e.target === range) return;
+        dragging = true;
+        stage.setPointerCapture(e.pointerId);
+        updateFromPointer(e.clientX);
+      });
+      stage.addEventListener("pointermove", (e) => {
+        if (dragging) updateFromPointer(e.clientX);
+      });
+      const stopDrag = () => {
+        dragging = false;
+      };
+      stage.addEventListener("pointerup", stopDrag);
+      stage.addEventListener("pointercancel", stopDrag);
+    }
+
+    thumbs.forEach((btn, idx) => {
+      btn.addEventListener("click", () => {
+        thumbs.forEach((b, i) => b.setAttribute("aria-pressed", String(i === idx)));
+        if (beforeImg && btn.dataset.before) {
+          beforeImg.src = btn.dataset.before;
+          if (btn.dataset.beforeAlt) beforeImg.alt = btn.dataset.beforeAlt;
+        }
+        if (afterImg && btn.dataset.after) {
+          afterImg.src = btn.dataset.after;
+          if (btn.dataset.afterAlt) afterImg.alt = btn.dataset.afterAlt;
+        }
+        cards.forEach((c, i) => (c.hidden = i !== idx));
+      });
+    });
+  });
+</script>

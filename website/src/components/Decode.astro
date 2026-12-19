@@ -1,5 +1,5 @@
 ---
-import { repo, translate, pr, evidence } from "../lib";
+import { base, repo, translate, pr, evidence } from "../lib";
 import TileMap from "./TileMap.astro";
 import Arrow from "./Arrow.astro";
 import data from "../../../benchmarks/summary.json";
@@ -7,21 +7,22 @@ import samples from "../../../benchmarks/samples.json";
 const { zh } = Astro.props;
 const t = translate(zh);
 const labels = [t("Rainy street", "雨后老街"), t("Coral reef", "珊瑚礁")];
+const cropSrcs = [base + "gallery/zh4k-001-street-crop.webp", base + "gallery/zh4k-002-reef-crop.webp"];
 const sample = data.decode["zh4k-001"];
 const asm = data.assembly["4096"];
 ---
 
 <section class="chapter wrap vae" id="vae">
   <div class="kicker">
-    <span>03</span>
-    {t("Upstream contribution", "社区贡献")} <i>/</i> vLLM-Omni
+    <span>04</span>
+    {t("4K VAE tile study", "4K VAE 分块研究")} <i>/</i> vLLM-Omni #12464
   </div>
   <div class="section-head">
     <h2>{t("441 tiles, fewer copies", "441 块图，更少的拷贝")}</h2>
     <p>
       {t(
-        "In a separate vLLM-Omni change, the decoder keeps only the neighbor strips it needs for blending. It writes image regions directly into the output.",
-        "在独立提交给 vLLM-Omni 的优化中，解码器只保留接缝混合所需的相邻边条，再把各区域直接写到输出图中。",
+        "In PR #12464 (by wu-jintao), the decoder keeps only the neighbor strips it needs for blending and writes image regions directly into the output. Inspect real 4K seams on the left.",
+        "在队友 wu-jintao 提交的 PR #12464 中，解码器只保留接缝混合所需的相邻边条，将各区域直接写入输出图。可在左侧真实 4K 图像上放大检查任意 64 像素接缝。",
       )}
     </p>
   </div>
@@ -49,6 +50,24 @@ const asm = data.assembly["4096"];
           const v = data.decode[s.id as keyof typeof data.decode];
           return (
             <div class="sample" hidden={i !== 1} data-item={i}>
+              <div class="crop-proof">
+                <img
+                  loading="lazy"
+                  src={cropSrcs[i]}
+                  alt={t("Native 1:1 4K pixel crop at Tile 220 seam", "Tile 220 接缝处 1:1 原生 4K 像素裁切")}
+                  width="128"
+                  height="128"
+                />
+                <div>
+                  <span class="mono crop-tag">{t("1:1 NATIVE 4K SEAM CROP · TILE 220", "1:1 原生 4K 接缝裁切 · TILE 220")}</span>
+                  <p>
+                    {t(
+                      "Direct 512 × 512 pixel crop centered at (1920, 1920) across the four-way tile blend boundary. Zero seam artifacts; zero RGB delta.",
+                      "直接从 4096 × 4096 真机 PNG 中心 (1920, 1920) 裁切的 512 × 512 原生像素，横跨四向拼缝，零接缝伪影、零像素差异。",
+                    )}
+                  </p>
+                </div>
+              </div>
               <dl>
                 <div>
                   <dt>{t("Full VAE decode", "完整 VAE 解码")}</dt>
@@ -103,8 +122,8 @@ const asm = data.assembly["4096"];
     </p>
     <p>
       {t(
-        "The illustration shows tile geometry. The two samples use fixed decoder inputs. Each pair of 4K outputs matched byte for byte. The local cosine scores use a separate evaluator.",
-        "插图用于解释分块几何。另用两份固定输入对照实测，每对 4K 输出都逐字节相同。本地余弦分数与赛事官方评分分开记录。",
+        "The interactive diagram overlays tile geometry directly onto the genuine 4K PNGs from the A3 replay. Each pair of 4K outputs matched byte for byte. Local cosine scores use a separate evaluator.",
+        "交互分块图直接叠加在 A3 复测的真实 4K PNG 上。每对 4K 输出均逐字节相同。本地余弦分数与赛事官方评分分开记录。",
       )}
     </p>
     <div class="footline">
@@ -122,11 +141,15 @@ const asm = data.assembly["4096"];
 </section>
 <script>
   const pickers = document.querySelectorAll<HTMLButtonElement>("[data-pick]");
+  const tilePhoto = document.getElementById("tile-photo");
   pickers.forEach((b, i) =>
     b.addEventListener("click", () => {
       pickers.forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
-      for (const set of ["[data-item]"])
-        document.querySelectorAll<HTMLElement>(set).forEach((v, n) => (v.hidden = i !== n));
+      document.querySelectorAll<HTMLElement>("[data-item]").forEach((v, n) => (v.hidden = i !== n));
+      if (tilePhoto) {
+        const nextHref = tilePhoto.getAttribute("data-src-" + i);
+        if (nextHref) tilePhoto.setAttribute("href", nextHref);
+      }
     }),
   );
 </script>
