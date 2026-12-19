@@ -63,8 +63,6 @@ Both fixed inputs produced byte-identical 4K PNG pairs. The memory reduction of 
 
 [Explore all 441 tiles](https://wu-jintao.github.io/MiniMax-H3-Ascend-Optimization/#vae) · [Patch, tests and reproduction](community/README.md) · [CLIP and image hashes](benchmarks/samples.json)
 
-## Credits and scope
-
-**Thebearcoding** and **[wu-jintao](https://github.com/wu-jintao)** collaborated on the competition solution. Thebearcoding led the Wave implementation. Wu Jintao prepared this public release and authored the independent VAE PR. Thanks to the [vLLM-Omni community](https://github.com/vllm-project/vllm-omni) for the inference framework and review.
+## License and scope
 
 Source code is available under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for provenance. Obtain [model weights](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) separately under the model's own terms. The [illustrations](website/scripts/landscapes.mjs) are drawn from mathematical curves.

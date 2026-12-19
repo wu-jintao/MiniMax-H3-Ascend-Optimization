@@ -63,8 +63,6 @@ python3 tools/verify.py
 
 [操作 441 块交互图](https://wu-jintao.github.io/MiniMax-H3-Ascend-Optimization/zh/#vae) · [补丁、测试与复核](community/README.md) · [本地 CLIP 和图片哈希](benchmarks/samples.json)
 
-## 协作与许可
-
-比赛方案由 **Thebearcoding** 与 **[wu-jintao](https://github.com/wu-jintao)** 协作完成。Thebearcoding 主导 Wave 系列实现，wu-jintao 整理公开版本，并独立提交 VAE 拼接 PR。感谢 [vLLM-Omni 社区](https://github.com/vllm-project/vllm-omni) 提供推理框架和评审。
+## 许可与说明
 
 源码采用 [Apache-2.0](LICENSE) 许可，来源说明见 [NOTICE](NOTICE)。[模型权重](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) 需按模型自身条款单独获取。封面与展示站插图由[数学曲线程序](website/scripts/landscapes.mjs)绘制。
