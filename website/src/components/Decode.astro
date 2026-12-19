@@ -1,0 +1,132 @@
+---
+import { repo, translate, pr, evidence } from "../lib";
+import TileMap from "./TileMap.astro";
+import Arrow from "./Arrow.astro";
+import data from "../../../benchmarks/summary.json";
+import samples from "../../../benchmarks/samples.json";
+const { zh } = Astro.props;
+const t = translate(zh);
+const labels = [t("Rainy street", "雨后老街"), t("Coral reef", "珊瑚礁")];
+const sample = data.decode["zh4k-001"];
+const asm = data.assembly["4096"];
+---
+
+<section class="chapter wrap vae" id="vae">
+  <div class="kicker">
+    <span>03</span>
+    {t("Upstream contribution", "社区贡献")} <i>/</i> vLLM-Omni
+  </div>
+  <div class="section-head">
+    <h2>{t("441 tiles, fewer copies", "441 块图，更少的拷贝")}</h2>
+    <p>
+      {t(
+        "In a separate vLLM-Omni change, the decoder keeps only the neighbor strips it needs for blending. It writes image regions directly into the output.",
+        "在独立提交给 vLLM-Omni 的优化中，解码器只保留接缝混合所需的相邻边条，再把各区域直接写到输出图中。",
+      )}
+    </p>
+  </div>
+  <div class="vae-grid">
+    <TileMap zh={zh} />
+    <div class="case-copy">
+      <div class="saving" aria-label={t("Less peak allocated memory per die", "每芯峰值分配减少")}>
+        <b>−{sample.saved_mib.toFixed(2)}</b> MiB
+      </div>
+      <p>
+        {t(
+          "Peak framework allocation per die fell from 3,087.52 to 2,162.75 MiB. Peak reserved memory stayed at 3,306 MiB.",
+          "每芯框架峰值分配从 3,087.52 MiB 降至 2,162.75 MiB。峰值预留显存维持在 3,306 MiB。",
+        )}
+      </p>
+      <div class="samples" role="group" aria-label={t("Fixed decoder input", "固定解码输入")}>
+        {labels.map((label, i) => (
+          <button type="button" data-pick={i} aria-pressed={i === 1 ? "true" : "false"}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <div aria-live="polite">
+        {samples.map((s, i) => {
+          const v = data.decode[s.id as keyof typeof data.decode];
+          return (
+            <div class="sample" hidden={i !== 1} data-item={i}>
+              <dl>
+                <div>
+                  <dt>{t("Full VAE decode", "完整 VAE 解码")}</dt>
+                  <dd>
+                    {v.base.median_ms.toFixed(3)} → {v.pr.median_ms.toFixed(3)} ms
+                  </dd>
+                </div>
+                <div>
+                  <dt>{t("Chinese CLIP cosine", "中文 CLIP 余弦")}</dt>
+                  <dd>
+                    {s.before.cosine.toFixed(6)} → {s.after.cosine.toFixed(6)}
+                  </dd>
+                </div>
+                <div>
+                  <dt>{t("Output PNGs", "输出 PNG")}</dt>
+                  <dd class="equal">{t("Byte-identical", "逐字节相同")}</dd>
+                </div>
+              </dl>
+              <details>
+                <summary>
+                  {t("Prompt and hashes", "提示词与哈希")} <span>{s.id}</span>
+                </summary>
+                <p lang="zh-CN">{s.prompt}</p>
+                <small>Seed {s.seed} · PNG SHA-256</small>
+                <code>{s.after.png}</code>
+              </details>
+              <div class="originals">
+                <a href={repo + "/blob/main/benchmarks/samples.json"}>
+                  {t("Sample records", "样例记录")} <Arrow angle={-45} />
+                </a>
+                <a href={repo + "/tree/main/community"}>
+                  {t("Check the patch", "复核补丁")} <Arrow angle={-45} />
+                </a>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  </div>
+  <div class="protocol">
+    <h3>{t("Two different clocks", "两种计时范围")}</h3>
+    <p>
+      {t("Assembly alone took", "单独测量拼接耗时为")}{" "}
+      <b>
+        {asm.base_ms.toFixed(3)} → {asm.pr_ms.toFixed(3)} ms
+      </b>
+      {t(
+        " on 4K synthetic tiles, 24 calls per version. Full eager decode saved about 3 ms per fixed input on A3, using 12 paired calls per version and input. Neither test includes denoising or serving time.",
+        "，使用 4K 合成图块，每版 24 次。昇腾 A3 双芯完整 eager 解码对两份固定输入各省约 3 毫秒，每版每个输入各 12 次双秩配对计时。两项均不含去噪与服务耗时。",
+      )}
+    </p>
+    <p>
+      {t(
+        "The illustration shows tile geometry. The two samples use fixed decoder inputs. Each pair of 4K outputs matched byte for byte. The local cosine scores use a separate evaluator.",
+        "插图用于解释分块几何。另用两份固定输入对照实测，每对 4K 输出都逐字节相同。本地余弦分数与赛事官方评分分开记录。",
+      )}
+    </p>
+    <div class="footline">
+      <a href={pr}>
+        vLLM-Omni #12464 <Arrow angle={-45} />
+      </a>
+      <a href={evidence}>
+        {t("A3 evidence", "A3 实测记录")} <Arrow angle={-45} />
+      </a>
+      <a href={pr + "#pullrequestreview-6402846521"}>
+        {t("CUDA checks by twu3202", "twu3202 的 CUDA 复测")} <Arrow angle={-45} />
+      </a>
+    </div>
+  </div>
+</section>
+<script>
+  const pickers = document.querySelectorAll<HTMLButtonElement>("[data-pick]");
+  pickers.forEach((b, i) =>
+    b.addEventListener("click", () => {
+      pickers.forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+      for (const set of ["[data-item]"])
+        document.querySelectorAll<HTMLElement>(set).forEach((v, n) => (v.hidden = i !== n));
+    }),
+  );
+</script>

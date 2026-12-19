@@ -1,0 +1,2104 @@
+diff --git a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py
+index 037f003903c3e23df89c5633d31fc57c5b987e65..a070bcf91cb18a9706b2fc90b195e8f106dbd7b2 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py
++++ b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py
+@@ -4,13 +4,18 @@
+ 
+ from __future__ import annotations
+ 
+-from collections.abc import Mapping
++import os
++
++from collections.abc import Mapping, Sequence
+ from contextlib import nullcontext
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any
+ 
+ import torch
++import torch.distributed as dist
+ import torch.nn as nn
++import torch.nn.functional as F
++from vllm.logger import init_logger
+ from vllm.model_executor.layers.linear import (
+     ColumnParallelLinear,
+     MergedColumnParallelLinear,
+@@ -38,6 +43,7 @@ from vllm_omni.diffusion.layers.indexed_modulation import (
+ from vllm_omni.diffusion.layers.norm import RMSNorm
+ from vllm_omni.diffusion.layers.rope import RotaryEmbedding
+ from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
++from vllm_omni.platforms import current_omni_platform
+ 
+ from .adaln_cache import MiniMaxH3RuntimeAdalnCache
+ from .vdnh3 import VDNConfig, VDNH3HybridAttention
+@@ -49,6 +55,508 @@ if TYPE_CHECKING:
+ 
+ _BF16_DTYPE = torch.bfloat16
+ _FP32_DTYPE = torch.float32
++logger = init_logger(__name__)
++
++
++def _npu_fused_qkv_laser_enabled() -> bool:
++    """Return True when the fused Ascend-Triton QKV->Laser path is enabled."""
++    raw = os.environ.get("H3_NPU_FUSED_QKV_LASER")
++    if raw is not None:
++        return raw.strip() == "1"
++    return os.environ.get("H3_NPU_LASER_FAST_PREPROCESS", "").strip().lower() in ("1", "la_preprocess")
++
++
++def _is_npu_device(tensor: torch.Tensor) -> bool:
++    return tensor.device.type == "npu"
++
++
++def _parse_int_env(name: str, default: int) -> int:
++    raw = os.environ.get(name)
++    if raw is None or not raw.strip():
++        return default
++    try:
++        return int(raw.strip())
++    except ValueError:
++        return default
++
++
++class H3FusedSPCommContext:
++    """Shared dual-stream comm & reusable scratch buffers for fused MIX_AIC_1_2 SP kernels.
++
++    Controlled by ``H3_NPU_FUSED_COMM_MODE`` in ``{"ag", "p2p", "serial", "nslice"}`` (default ``"ag"``):
++      - ``"ag"``: forks ``all_gather_into_tensor(ag_x_full, x_sp)`` onto ``comm_stream``
++        while the main stream runs the local half on ``x_sp``, joins ``ev_comm_done``,
++        then runs the remote half on ``ag_x_full[peer*M_sp:(peer+1)*M_sp]``.
++      - ``"nslice"``: forks ``all_gather_into_tensor(ag_x_full, x_sp)`` onto ``comm_stream``,
++        runs Phase 1 on local ``x_sp`` over ``[0, split_nb)`` N-tiles, joins ``ev_comm_done``,
++        then runs Phase 2 on full ``ag_x_full`` (falls back to ``"ag"`` when ``B > 1``,
++        ``m_total % 128 != 0``, or region kernel is unavailable).
++      - ``"p2p"``: forks ``batch_isend_irecv`` exchanging ``x_sp <-> ag_x_remote`` on
++        ``comm_stream`` (half the HBM write traffic), falling back to ``"ag"`` if P2P
++        is unavailable.
++      - ``"serial"``: gathers ``ag_x_full`` on the main stream and executes a single full-M pass.
++    """
++
++    def __init__(
++        self,
++        *,
++        tp_group: Any,
++        tp_rank: int,
++        tp_world: int,
++        device: torch.device,
++    ) -> None:
++        self.tp_group = tp_group
++        self.tp_rank = int(tp_rank)
++        self.tp_world = int(tp_world)
++        self.peer_rank = 1 - self.tp_rank
++        self.device = device
++        self.peer_global_rank: int | None = None
++        try:
++            get_global_rank = getattr(dist, "get_global_rank", None)
++            if callable(get_global_rank):
++                self.peer_global_rank = int(get_global_rank(tp_group, self.peer_rank))
++        except Exception:
++            self.peer_global_rank = None
++        self.comm_stream: Any = None
++        self.ev_start: Any = None
++        self.ev_comm_done: Any = None
++        if device.type == "npu":
++            self.comm_stream = torch.npu.Stream(device=device)
++            self.ev_start = torch.npu.Event()
++            self.ev_comm_done = torch.npu.Event()
++        self._ag_x_full: torch.Tensor | None = None
++        self._ag_x_remote: torch.Tensor | None = None
++        self._block_arena: torch.Tensor | None = None
++        self._out_2d_buf: torch.Tensor | None = None
++        self._mod_out_buf: torch.Tensor | None = None
++        self._partial_peer: torch.Tensor | None = None
++        self._my_partial: torch.Tensor | None = None
++        self._peer_partial: torch.Tensor | None = None
++
++    def comm_mode(self) -> str:
++        raw = os.environ.get("H3_NPU_FUSED_COMM_MODE", "ag").strip().lower()
++        if raw == "nslice":
++            return "nslice"
++        if raw == "p2p":
++            if (
++                self.peer_global_rank is None
++                or not callable(getattr(dist, "batch_isend_irecv", None))
++                or not hasattr(dist, "P2POp")
++            ):
++                return "ag"
++            return "p2p"
++        if raw == "serial":
++            return "serial"
++        return "ag"
++
++    def _ensure_arena_bytes(self, nbytes: int, device: torch.device) -> torch.Tensor:
++        """High-water-mark uint8 scratch arena shared across temporally disjoint main-stream stages."""
++        nbytes_i = int(nbytes)
++        buf = self._block_arena
++        if buf is None or buf.device != device or int(buf.numel()) < nbytes_i:
++            self._block_arena = None
++            with torch.inference_mode(False), torch.no_grad():
++                buf = torch.empty((nbytes_i,), dtype=torch.uint8, device=device)
++            self._block_arena = buf
++        return buf
++
++    def get_scratch_view(self, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
++        """Return a zero-copy contiguous view into the Unified Block Scratch Arena."""
++        elems = 1
++        for dim in shape:
++            elems *= int(dim)
++        itemsize = getattr(dtype, "itemsize", None) or torch.empty((), dtype=dtype).element_size()
++        nbytes = elems * int(itemsize)
++        arena = self._ensure_arena_bytes(nbytes, device)
++        return arena[:nbytes].view(dtype).view(shape)
++
++    def get_batched_bnsd_buffers(
++        self,
++        batch: int,
++        heads: int,
++        s_pad: int,
++        device: torch.device,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        """Return zero-copy contiguous ``[B, H, s_pad, 128]`` Q/K (BF16) & V (FP16) slices in ``_block_arena``."""
++        b_i, h_i, s_i = int(batch), int(heads), int(s_pad)
++        # Each tensor is b_i * h_i * s_i * 256 bytes -> always >= 256-byte aligned.
++        per_bytes = b_i * h_i * s_i * 128 * 2
++        arena = self._ensure_arena_bytes(3 * per_bytes, device)
++        q = arena[0:per_bytes].view(torch.bfloat16).view(b_i, h_i, s_i, 128)
++        k = arena[per_bytes : 2 * per_bytes].view(torch.bfloat16).view(b_i, h_i, s_i, 128)
++        v = arena[2 * per_bytes : 3 * per_bytes].view(torch.float16).view(b_i, h_i, s_i, 128)
++        return q, k, v
++
++    def get_out_2d_buf(self, m_full: int, width: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
++        """High-water-mark reusable ``[m_full, width]`` FA BSND output buffer."""
++        m_i, w_i = int(m_full), int(width)
++        needed = m_i * w_i
++        buf = self._out_2d_buf
++        if buf is None or buf.dtype != dtype or buf.device != device or int(buf.numel()) < needed:
++            self._out_2d_buf = None
++            with torch.inference_mode(False), torch.no_grad():
++                buf = torch.empty((needed,), dtype=dtype, device=device)
++            self._out_2d_buf = buf
++        return buf[:needed].view(m_i, w_i)
++
++    def get_ag_x_full(self, m_full: int, hidden: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
++        m_i, h_i = int(m_full), int(hidden)
++        needed = m_i * h_i
++        buf = self._ag_x_full
++        if buf is None or buf.dtype != dtype or buf.device != device or int(buf.numel()) < needed:
++            self._ag_x_full = None
++            with torch.inference_mode(False), torch.no_grad():
++                buf = torch.empty((needed,), dtype=dtype, device=device)
++            self._ag_x_full = buf
++        return buf[:needed].view(m_i, h_i)
++
++    def get_ag_x_remote(self, m_sp: int, hidden: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
++        m_i, h_i = int(m_sp), int(hidden)
++        needed = m_i * h_i
++        buf = self._ag_x_remote
++        if buf is None or buf.dtype != dtype or buf.device != device or int(buf.numel()) < needed:
++            self._ag_x_remote = None
++            with torch.inference_mode(False), torch.no_grad():
++                buf = torch.empty((needed,), dtype=dtype, device=device)
++            self._ag_x_remote = buf
++        return buf[:needed].view(m_i, h_i)
++
++    def get_fc1_out_buf(self, m_full: int, n_out: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
++        # Zero-copy slice of Unified Block Scratch Arena (disjoint from Attention BNSD & final AG).
++        return self.get_scratch_view((int(m_full), int(n_out)), dtype, device)
++
++    def get_mod_out_buf(self, m_sp: int, hidden: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
++        """Reusable ``[M_sp, hidden]`` buffer for modulated SP activations passed to ``comm_stream``.
++
++        Reusing one persistent tensor across all 50 blocks x 2 projections (100 AllGathers/step)
++        prevents ``ProcessGroupHCCL`` ``record_stream(comm_stream)`` from pinning 100 separate
++        tensors (~8.5 GiB at B=1, ~42.3 GiB at B=5) on the NPU caching allocator deferred-free list.
++        """
++        m_i, h_i = int(m_sp), int(hidden)
++        needed = m_i * h_i
++        buf = self._mod_out_buf
++        if buf is None or buf.dtype != dtype or buf.device != device or int(buf.numel()) < needed:
++            self._mod_out_buf = None
++            with torch.inference_mode(False), torch.no_grad():
++                buf = torch.empty((needed,), dtype=dtype, device=device)
++            self._mod_out_buf = buf
++        return buf[:needed].view(m_i, h_i)
++
++    def get_rowproj_partial_bufs(
++        self,
++        m_sp: int,
++        n_dim: int,
++        dtype: torch.dtype,
++        device: torch.device,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        """Lazily allocate reusable ``(partial_peer, my_partial, peer_partial)`` [M_sp, N] buffers."""
++        shape = (m_sp, n_dim)
++        p_peer = self._partial_peer
++        my_p = self._my_partial
++        peer_p = self._peer_partial
++        if (
++            p_peer is None
++            or my_p is None
++            or peer_p is None
++            or tuple(p_peer.shape) != shape
++            or p_peer.dtype != dtype
++            or p_peer.device != device
++        ):
++            self._partial_peer = None
++            self._my_partial = None
++            self._peer_partial = None
++            with torch.inference_mode(False), torch.no_grad():
++                p_peer = torch.empty(shape, dtype=dtype, device=device)
++                my_p = torch.empty(shape, dtype=dtype, device=device)
++                peer_p = torch.empty(shape, dtype=dtype, device=device)
++            self._partial_peer = p_peer
++            self._my_partial = my_p
++            self._peer_partial = peer_p
++        return p_peer, my_p, peer_p
++
++    def run_overlapped_rowproj_p2p(
++        self,
++        x_full: torch.Tensor,
++        w_kn_nz: torch.Tensor,
++    ) -> tuple[torch.Tensor, torch.Tensor] | None:
++        """Breakthrough A3: pure-20-AIC GEMM (peer half) + overlapped P2P || GEMM (local half).
++
++        Returns ``(my_partial, peer_partial)`` [M_sp, N] ready for fused Add2 modulation,
++        or ``None`` if ineligible so caller falls back cleanly to MC2 MMRS.
++        """
++        if (
++            self.comm_stream is None
++            or self.tp_world != 2
++            or self.peer_global_rank is None
++            or not callable(getattr(dist, "batch_isend_irecv", None))
++            or not hasattr(dist, "P2POp")
++            or x_full.device.type != "npu"
++            or x_full.ndim != 2
++            or w_kn_nz.ndim != 2
++            or x_full.dtype != torch.bfloat16
++            or w_kn_nz.dtype != torch.bfloat16
++            or w_kn_nz.device != x_full.device
++            or not (x_full.is_contiguous() and w_kn_nz.is_contiguous())
++        ):
++            return None
++
++        m_full, k_dim = int(x_full.shape[0]), int(x_full.shape[1])
++        n_dim = int(w_kn_nz.shape[1])
++        if (
++            m_full <= 0
++            or (m_full % 2) != 0
++            or tuple(w_kn_nz.shape) != (k_dim, n_dim)
++            or k_dim <= 0
++            or (k_dim % 128) != 0
++            or k_dim > 65535
++            or n_dim <= 0
++            or (n_dim % 256) != 0
++            or n_dim > 5376
++        ):
++            return None
++        m_sp = m_full // 2
++        if (m_sp % 64) != 0:
++            return None
++
++        try:
++            from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_gemm_nz import (
++                is_h3_fast_gemm_nz_available,
++                run_h3_fast_gemm_nz,
++            )
++            from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_mod import is_h3_fast_mod_add2_available
++        except Exception:
++            return None
++
++        if not (is_h3_fast_gemm_nz_available(x_full.device) and is_h3_fast_mod_add2_available(x_full.device)):
++            return None
++
++        partial_peer, my_partial, peer_partial = self.get_rowproj_partial_bufs(
++            m_sp, n_dim, x_full.dtype, x_full.device
++        )
++        x_peer = x_full[self.peer_rank * m_sp : (self.peer_rank + 1) * m_sp]
++        x_local = x_full[self.tp_rank * m_sp : (self.tp_rank + 1) * m_sp]
++
++        main_stream = torch.npu.current_stream(x_full.device)
++        if not run_h3_fast_gemm_nz(x_peer, w_kn_nz, partial_peer):
++            return None
++        self.ev_start.record(main_stream)
++        with torch.npu.stream(self.comm_stream):
++            self.comm_stream.wait_event(self.ev_start)
++            ops = [
++                dist.P2POp(dist.isend, partial_peer, self.peer_global_rank, group=self.tp_group),
++                dist.P2POp(dist.irecv, peer_partial, self.peer_global_rank, group=self.tp_group),
++            ]
++            reqs = dist.batch_isend_irecv(ops)
++            for req in reqs:
++                req.wait()
++            self.ev_comm_done.record(self.comm_stream)
++        try:
++            ok_local = bool(run_h3_fast_gemm_nz(x_local, w_kn_nz, my_partial))
++        finally:
++            main_stream.wait_event(self.ev_comm_done)
++        if not ok_local:
++            return None
++        return my_partial, peer_partial
++
++    def run_overlapped_nslice(
++        self,
++        x_sp: torch.Tensor,
++        run_phase1_fn: Any,
++        run_phase2_fn: Any,
++    ) -> bool:
++        """Execute N-Slice overlapped fused kernel across TP=2 SP shards.
++
++        Forks ``all_gather_into_tensor(ag_full, x_sp)`` onto ``comm_stream``,
++        runs Phase 1 on local ``x_sp`` while AllGather transfers in parallel,
++        joins ``ev_comm_done``, then runs Phase 2 on full ``ag_full``.
++        """
++        if self.comm_stream is None or x_sp.device.type != "npu" or self.tp_world != 2 or self.tp_group is None:
++            return False
++        m_sp, k_dim = int(x_sp.shape[0]), int(x_sp.shape[1])
++        m_full = m_sp * 2
++        ag_full = self.get_ag_x_full(m_full, k_dim, x_sp.dtype, x_sp.device)
++        main_stream = torch.npu.current_stream(x_sp.device)
++        self.ev_start.record(main_stream)
++        with torch.npu.stream(self.comm_stream):
++            self.comm_stream.wait_event(self.ev_start)
++            dist.all_gather_into_tensor(ag_full, x_sp, group=self.tp_group)
++            self.ev_comm_done.record(self.comm_stream)
++        try:
++            ok_phase1 = bool(run_phase1_fn(x_sp))
++        finally:
++            main_stream.wait_event(self.ev_comm_done)
++        if not ok_phase1:
++            return False
++        return bool(run_phase2_fn(ag_full))
++
++    def run_overlapped_two_half(
++        self,
++        x_sp: torch.Tensor,
++        run_half_fn: Any,
++        run_serial_fn: Any,
++    ) -> bool:
++        """Execute a two-half overlapped (or serial) fused kernel across TP=2 SP shards."""
++        m_sp, k_dim = int(x_sp.shape[0]), int(x_sp.shape[1])
++        m_full = m_sp * 2
++        mode = self.comm_mode()
++
++        if mode == "serial" or self.comm_stream is None or x_sp.device.type != "npu":
++            ag_full = self.get_ag_x_full(m_full, k_dim, x_sp.dtype, x_sp.device)
++            dist.all_gather_into_tensor(ag_full, x_sp, group=self.tp_group)
++            return bool(run_serial_fn(ag_full))
++
++        main_stream = torch.npu.current_stream(x_sp.device)
++        if mode == "p2p":
++            x_remote = self.get_ag_x_remote(m_sp, k_dim, x_sp.dtype, x_sp.device)
++            self.ev_start.record(main_stream)
++            with torch.npu.stream(self.comm_stream):
++                self.comm_stream.wait_event(self.ev_start)
++                ops = [
++                    dist.P2POp(dist.isend, x_sp, self.peer_global_rank, group=self.tp_group),
++                    dist.P2POp(dist.irecv, x_remote, self.peer_global_rank, group=self.tp_group),
++                ]
++                reqs = dist.batch_isend_irecv(ops)
++                for req in reqs:
++                    req.wait()
++                self.ev_comm_done.record(self.comm_stream)
++            try:
++                ok_local = bool(run_half_fn(x_sp, self.tp_rank))
++            finally:
++                main_stream.wait_event(self.ev_comm_done)
++            if not ok_local:
++                return False
++            return bool(run_half_fn(x_remote, self.peer_rank))
++
++        # Default: mode == "ag"
++        ag_full = self.get_ag_x_full(m_full, k_dim, x_sp.dtype, x_sp.device)
++        self.ev_start.record(main_stream)
++        with torch.npu.stream(self.comm_stream):
++            self.comm_stream.wait_event(self.ev_start)
++            dist.all_gather_into_tensor(ag_full, x_sp, group=self.tp_group)
++            self.ev_comm_done.record(self.comm_stream)
++        try:
++            ok_local = bool(run_half_fn(x_sp, self.tp_rank))
++        finally:
++            main_stream.wait_event(self.ev_comm_done)
++        if not ok_local:
++            return False
++        x_remote = ag_full[self.peer_rank * m_sp : (self.peer_rank + 1) * m_sp]
++        return bool(run_half_fn(x_remote, self.peer_rank))
++
++
++def _gate_rms_norm_scale_shift_maybe_add2(
++    residual: torch.Tensor,
++    gate: torch.Tensor,
++    branch_or_pair: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
++    weight: torch.Tensor,
++    shift: torch.Tensor,
++    scale: torch.Tensor,
++    indices: torch.Tensor,
++    eps: float,
++    *,
++    modulated_out_buf: torch.Tensor | None = None,
++    residual_out_buf: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Dispatch Add2 fused TP=2 reduce+gate+RMSNorm+AdaLN when ``branch_or_pair`` is a partial pair."""
++    if isinstance(branch_or_pair, tuple):
++        my_p, peer_p = branch_or_pair
++        try:
++            from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_mod import (
++                run_h3_fast_add2_gate_rms_norm_scale_shift,
++            )
++
++            res_c = residual if residual.is_contiguous() else residual.contiguous()
++            gate_c = gate if gate.is_contiguous() else gate.contiguous()
++            w_c = weight if weight.is_contiguous() else weight.contiguous()
++            sh_c = shift if shift.is_contiguous() else shift.contiguous()
++            sc_c = scale if scale.is_contiguous() else scale.contiguous()
++            idx_c = indices if indices.is_contiguous() else indices.contiguous()
++            res_out = (
++                residual_out_buf
++                if (
++                    residual_out_buf is not None
++                    and residual_out_buf.shape == res_c.shape
++                    and residual_out_buf.dtype == res_c.dtype
++                    and residual_out_buf.device == res_c.device
++                    and residual_out_buf.is_contiguous()
++                )
++                else torch.empty_like(res_c)
++            )
++            mod_out = (
++                modulated_out_buf
++                if (
++                    modulated_out_buf is not None
++                    and modulated_out_buf.shape == res_c.shape
++                    and modulated_out_buf.dtype == res_c.dtype
++                    and modulated_out_buf.device == res_c.device
++                    and modulated_out_buf.is_contiguous()
++                )
++                else torch.empty_like(res_c)
++            )
++            if run_h3_fast_add2_gate_rms_norm_scale_shift(
++                res_c,
++                gate_c,
++                my_p,
++                peer_p,
++                w_c,
++                sh_c,
++                sc_c,
++                idx_c,
++                res_out,
++                mod_out,
++                eps=float(eps),
++            ):
++                return res_out, mod_out
++        except Exception:
++            pass
++        return indexed_gate_rms_norm_scale_shift(
++            residual,
++            gate,
++            my_p + peer_p,
++            weight,
++            shift,
++            scale,
++            indices,
++            eps,
++            modulated_out_buf=modulated_out_buf,
++            residual_out_buf=residual_out_buf,
++        )
++    return indexed_gate_rms_norm_scale_shift(
++        residual,
++        gate,
++        branch_or_pair,
++        weight,
++        shift,
++        scale,
++        indices,
++        eps,
++        modulated_out_buf=modulated_out_buf,
++        residual_out_buf=residual_out_buf,
++    )
++
++
++def _indexed_gate_maybe_add2(
++    x: torch.Tensor,
++    gate: torch.Tensor,
++    other_or_pair: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
++    indices: torch.Tensor,
++) -> torch.Tensor:
++    """Dispatch Add2 fused TP=2 reduce+indexed_gate when ``other_or_pair`` is a partial pair."""
++    if isinstance(other_or_pair, tuple):
++        my_p, peer_p = other_or_pair
++        try:
++            from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_mod import run_h3_fast_add2_indexed_gate
++
++            x_c = x if x.is_contiguous() else x.contiguous()
++            gate_c = gate if gate.is_contiguous() else gate.contiguous()
++            idx_c = indices if indices.is_contiguous() else indices.contiguous()
++            out = torch.empty_like(x_c)
++            if run_h3_fast_add2_indexed_gate(x_c, gate_c, my_p, peer_p, idx_c, out):
++                return out
++        except Exception:
++            pass
++        return indexed_gate(x, gate, my_p + peer_p, indices)
++    return indexed_gate(x, gate, other_or_pair, indices)
+ 
+ 
+ # AdaLN modality count: token tags carry -1 for padding and 0/1/2 for
+@@ -252,6 +760,12 @@ class MiniMaxH3Attention(nn.Module):
+         # VDN-H3 hybrid attention; built by enable_vdn for a VDN checkpoint.
+         self.vdn: VDNH3HybridAttention | None = None
+         self._prefix = prefix
++        # Set to True by MiniMaxH3DiTModel._apply_laser_scale_absorption() when
++        # 2^±8 input/output scales are absorbed into q_norm/k_norm/V/out_proj.
++        self._laser_scale_absorbed: bool = False
++        # Set to True by MiniMaxH3DiTModel._prepare_mc2_sp() when out_proj uses
++        # F.linear(FRACTAL_NZ) + dist.reduce_scatter_tensor instead of ND MC2.
++        self._mc2_out_nz_rs: bool = False
+         from .attention.fastvideo_h3 import MiniMaxH3VSAImpl
+ 
+         self.attention = Attention(
+@@ -421,6 +935,7 @@ class MiniMaxH3Attention(nn.Module):
+             if used_kv < kv_total and not no_mask and not use_ring:
+                 attn_mask = torch.arange(kv_total, device=q.device)[None] < used_kv
+ 
++        laser_scale_absorbed = bool(getattr(self, "_laser_scale_absorbed", False))
+         extra: dict[str, Any] = {
+             "cu_seqlens_q": cu_seqlens,
+             "cu_seqlens_k": kv_cu_seqlens,
+@@ -429,6 +944,7 @@ class MiniMaxH3Attention(nn.Module):
+             "valid_kv_length": used_kv,
+             "npu_attn_varlen": not use_ring,
+             "laser_input_scale": MINIMAX_H3_LASER_INPUT_SCALE,
++            "laser_scale_absorbed": laser_scale_absorbed,
+             **({"vsa_h3_sparsity": self.vsa_sparsity} if self.vsa_sparsity is not None else {}),
+             "vsa_h3_tile_size": self.vsa_tile_size,
+             "vsa_h3_ref_policy": self.vsa_ref_policy,
+@@ -468,6 +984,7 @@ class MiniMaxH3Attention(nn.Module):
+             extra=extra,
+             video_layout=video_layout,
+         )
++        metadata.laser_scale_absorbed = laser_scale_absorbed
+         return self.attention(
+             q.unsqueeze(0),
+             k.unsqueeze(0),
+@@ -475,12 +992,14 @@ class MiniMaxH3Attention(nn.Module):
+             metadata,
+         ).squeeze(0)
+ 
+-    def _project_qkv(
+-        self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
++    def _norm_rope_qkv(
++        self,
++        qkv: torch.Tensor,
++        rope_table: torch.Tensor | None,
++        vdn_window: VDNLayout | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+-        """Project/normalize/rotate QKV, retaining raw Q/K for the VDN branch."""
+-        total = x.shape[0]
+-        qkv, _ = self.qkv_proj(x)
++        """Split fused QKV, apply QK-Norm and RoPE, retaining raw Q/K for the VDN branch."""
++        total = qkv.shape[0]
+         q_size = self.num_heads * self.head_dim
+         kv_size = self.num_kv_heads * self.head_dim
+         q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
+@@ -505,6 +1024,905 @@ class MiniMaxH3Attention(nn.Module):
+             )
+         return q, k, v, q_raw, k_raw
+ 
++    def _project_qkv(
++        self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++        """Project/normalize/rotate QKV, retaining raw Q/K for the VDN branch."""
++        qkv, _ = self.qkv_proj(x)
++        return self._norm_rope_qkv(qkv, rope_table, vdn_window)
++
++    def _resolve_fused_qkv_laser_kv_seqlen(
++        self,
++        qkv: torch.Tensor,
++        *,
++        rope_table: torch.Tensor | None,
++        cu_seqlens: torch.Tensor,
++        max_seqlen: int,
++        packed_total: int | None,
++        num_requests: int,
++        reference_kv_state: MiniMaxH3ReferenceKVTier2State | None,
++        reference_kv_compact: bool,
++        vdn_window: VDNLayout | None,
++    ) -> int | None:
++        """Return exact ``kv_seqlen`` iff all guards for fused Ascend-Triton QKV->Laser hold."""
++        if not _npu_fused_qkv_laser_enabled():
++            return None
++        if os.environ.get("MINDIE_SD_FA_TYPE", "").strip().lower() != "ascend_laser_attention":
++            return None
++        if os.environ.get("H3_NPU_ATTN_BACKEND_OVERRIDE", "").strip():
++            return None
++        if not bool(getattr(self, "_laser_scale_absorbed", False)):
++            return None
++        if not _is_npu_device(qkv) or qkv.dtype != _BF16_DTYPE or qkv.ndim != 2 or not qkv.is_contiguous():
++            return None
++        if (
++            self.num_heads != self.num_kv_heads
++            or self.head_dim != 128
++            or self.rot_dim != 96
++            or int(qkv.shape[1]) != 3 * self.num_heads * 128
++        ):
++            return None
++        if self.q_norm.variance_epsilon != self.k_norm.variance_epsilon:
++            return None
++        if self.q_norm.weight.device != qkv.device or self.k_norm.weight.device != qkv.device:
++            return None
++
++        qkv_rows = int(qkv.shape[0])
++        laser_total = int(packed_total) if packed_total is not None else qkv_rows
++        if laser_total < 256 or laser_total % 256 != 0:
++            return None
++        if qkv_rows <= 0 or qkv_rows > laser_total or qkv_rows % 64 != 0:
++            return None
++        if (
++            rope_table is None
++            or rope_table.ndim != 2
++            or int(rope_table.shape[0]) not in (qkv_rows, laser_total)
++            or int(rope_table.shape[1]) != 96
++            or rope_table.device != qkv.device
++            or rope_table.dtype not in (_BF16_DTYPE, _FP32_DTYPE)
++        ):
++            return None
++        if (
++            num_requests != 1
++            or vdn_window is not None
++            or self.vdn is not None
++            or reference_kv_state is not None
++            or reference_kv_compact
++            or self.to_gate_compress is not None
++            or _ring_sequence_parallel_is_active(self.attention)
++        ):
++            return None
++        if cu_seqlens.ndim != 1 or int(cu_seqlens.shape[0]) > 3:
++            return None
++        max_seqlen_int = int(max_seqlen)
++        if not 0 < max_seqlen_int <= qkv_rows:
++            return None
++        kv_seqlen = min(max_seqlen_int, laser_total, qkv_rows)
++        # Exact Laser alignment invariant: q_seq_pad == kv_seq_pad == laser_total
++        # (at most one 256-token tail block), and every real KV token fits in qkv[:qkv_rows].
++        if kv_seqlen < 256 or not (laser_total - 256 < kv_seqlen <= qkv_rows):
++            return None
++        if getattr(self.attention, "causal", False):
++            return None
++        backend = self.attention.effective_attention()[1]
++        if backend is None or backend.get_name() != "FLASH_ATTN":
++            return None
++        return kv_seqlen
++
++    def _try_fused_qkv_rope_fa_sp(
++        self,
++        x_sp: torch.Tensor,
++        *,
++        tp_world: int,
++        tp_group: Any,
++        fused_comm_ctx: H3FusedSPCommContext | None,
++        rope_table: torch.Tensor | None,
++        cu_seqlens: torch.Tensor,
++        max_seqlen: int,
++        packed_total: int | None,
++        num_requests: int,
++        reference_kv_state: MiniMaxH3ReferenceKVTier2State | None,
++        reference_kv_compact: bool,
++        vdn_window: VDNLayout | None,
++        batch_item_rows: int | None = None,
++        batch_rope_tables: Sequence[torch.Tensor] | None = None,
++        batch_rope_packed: torch.Tensor | None = None,
++        batch_kv_seqlens: Sequence[int] | None = None,
++        batch_laser_totals: Sequence[int] | None = None,
++        batch_cu_seqlens: Sequence[torch.Tensor] | None = None,
++    ) -> torch.Tensor | None:
++        """Attempt dual-stream overlapped MIX_AIC_1_2 fused QKV+RoPE+BNSD -> DAV_2201 Fast FA."""
++        del batch_cu_seqlens
++        if (
++            os.environ.get("H3_NPU_FUSED_QKV_BNSD", "0") != "1"
++            or not getattr(self, "_use_fused_qkv_bnsd", False)
++            or not hasattr(self.qkv_proj, "_mc2_w_kn")
++            or fused_comm_ctx is None
++            or tp_world != 2
++            or tp_group is None
++        ):
++            return None
++        if os.environ.get("MINDIE_SD_FA_TYPE", "").strip().lower() != "ascend_laser_attention":
++            return None
++        if os.environ.get("H3_NPU_ATTN_BACKEND_OVERRIDE", "").strip():
++            return None
++        if not bool(getattr(self, "_laser_scale_absorbed", False)):
++            return None
++        if not _is_npu_device(x_sp) or x_sp.ndim != 2 or x_sp.dtype != _BF16_DTYPE:
++            return None
++        if (
++            num_requests != 1
++            or vdn_window is not None
++            or self.vdn is not None
++            or reference_kv_state is not None
++            or reference_kv_compact
++            or self.to_gate_compress is not None
++            or _ring_sequence_parallel_is_active(self.attention)
++        ):
++            return None
++        if (
++            self.num_heads != self.num_kv_heads
++            or self.num_heads <= 0
++            or (self.num_heads % 2) != 0
++            or (3 * self.num_heads * 128) > 65535
++            or self.head_dim != 128
++            or self.rot_dim != 96
++            or self.q_norm.variance_epsilon != self.k_norm.variance_epsilon
++            or self.q_norm.weight.dtype != _BF16_DTYPE
++            or self.k_norm.weight.dtype != _BF16_DTYPE
++            or self.q_norm.weight.device != x_sp.device
++            or self.k_norm.weight.device != x_sp.device
++        ):
++            return None
++
++        m_sp, k_dim = int(x_sp.shape[0]), int(x_sp.shape[1])
++        m_full = m_sp * 2
++        if m_sp <= 0 or (m_sp % 64) != 0 or k_dim <= 0 or (k_dim % 128) != 0 or k_dim > 65535:
++            return None
++        if getattr(self.attention, "causal", False):
++            return None
++        backend = self.attention.effective_attention()[1]
++        if backend is None or backend.get_name() != "FLASH_ATTN":
++            return None
++
++        effective_sm_scale = float(self.softmax_scale) * (float(MINIMAX_H3_LASER_INPUT_SCALE) ** 2)
++        use_unit_scale = os.environ.get("H3_NPU_FA_V6_UNIT_SCALE", "0") == "1"
++        q_scale = effective_sm_scale if use_unit_scale else 1.0
++        fa_scale = 1.0 if use_unit_scale else effective_sm_scale
++
++        # Batched SP path (B = 2..8): single batched A2 kernel over [M_full, K] -> per-item FA into out_2d slices.
++        if batch_item_rows is not None:
++            if (
++                batch_rope_tables is None
++                or batch_kv_seqlens is None
++                or not (2 <= len(batch_kv_seqlens) <= 8)
++                or len(batch_rope_tables) != len(batch_kv_seqlens)
++            ):
++                return None
++            b_sz = len(batch_kv_seqlens)
++            item_rows_i = int(batch_item_rows)
++            if item_rows_i <= 0 or (item_rows_i % 64) != 0 or m_full != b_sz * item_rows_i:
++                return None
++            s_pads = (
++                [int(lt) for lt in batch_laser_totals]
++                if batch_laser_totals is not None
++                else [item_rows_i] * b_sz
++            )
++            if len(s_pads) != b_sz or len(set(s_pads)) != 1:
++                return None
++            s_pad_b = s_pads[0]
++            if s_pad_b < 256 or (s_pad_b % 256) != 0 or item_rows_i > s_pad_b:
++                return None
++            kv_list = [int(k) for k in batch_kv_seqlens]
++            if any(k < 256 or not (s_pad_b - 256 < k <= item_rows_i) for k in kv_list):
++                return None
++
++            if (
++                batch_rope_packed is not None
++                and batch_rope_packed.ndim == 2
++                and tuple(batch_rope_packed.shape) == (m_full, 96)
++                and batch_rope_packed.device == x_sp.device
++                and batch_rope_packed.dtype == _BF16_DTYPE
++            ):
++                rope_packed = (
++                    batch_rope_packed if batch_rope_packed.is_contiguous() else batch_rope_packed.contiguous()
++                )
++            else:
++                if any(
++                    r is None
++                    or r.ndim != 2
++                    or int(r.shape[0]) < item_rows_i
++                    or int(r.shape[1]) != 96
++                    or r.device != x_sp.device
++                    or r.dtype != _BF16_DTYPE
++                    for r in batch_rope_tables
++                ):
++                    return None
++                rope_packed = torch.cat([r[:item_rows_i] for r in batch_rope_tables], dim=0).contiguous()
++
++            try:
++                from vllm_omni.diffusion.attention.backends.flash_attn import run_h3_fast_fa_from_bnsd
++                from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_fa import is_h3_fast_fa_available
++                from vllm_omni.diffusion.models.minimax_h3.npu.h3_fused_qkv_rope_bnsd import (
++                    is_h3_fused_qkv_rope_bnsd_batched_available,
++                    run_h3_fused_qkv_rope_bnsd_batched,
++                )
++            except Exception:
++                return None
++
++            if not (
++                is_h3_fast_fa_available(x_sp.device)
++                and is_h3_fused_qkv_rope_bnsd_batched_available(x_sp.device)
++            ):
++                return None
++
++            q_bnsd, k_bnsd, v_bnsd = fused_comm_ctx.get_batched_bnsd_buffers(
++                b_sz,
++                self.num_heads,
++                s_pad_b,
++                x_sp.device,
++            )
++            out_2d = fused_comm_ctx.get_out_2d_buf(
++                m_full,
++                self.num_heads * 128,
++                x_sp.dtype,
++                x_sp.device,
++            )
++            qw_c = self.q_norm.weight if self.q_norm.weight.is_contiguous() else self.q_norm.weight.contiguous()
++            kw_c = self.k_norm.weight if self.k_norm.weight.is_contiguous() else self.k_norm.weight.contiguous()
++            w_qkv_nz = self.qkv_proj._mc2_w_kn
++            eps_val = float(self.q_norm.variance_epsilon)
++
++            def _run_half_b(x_half: torch.Tensor, shard_rank: int) -> bool:
++                # CRITICAL: zero_tail_rows=1 on BOTH halves (shard 0 owns ends of items 0..floor(B/2)-1)!
++                return run_h3_fused_qkv_rope_bnsd_batched(
++                    x_half,
++                    w_qkv_nz,
++                    qw_c,
++                    kw_c,
++                    rope_packed,
++                    q_bnsd,
++                    k_bnsd,
++                    v_bnsd,
++                    item_rows=item_rows_i,
++                    row_offset=shard_rank * m_sp,
++                    kv_seqlens=kv_list,
++                    eps=eps_val,
++                    q_scale=q_scale,
++                    zero_tail_rows=1,
++                )
++
++            def _run_serial_b(x_full: torch.Tensor) -> bool:
++                return run_h3_fused_qkv_rope_bnsd_batched(
++                    x_full,
++                    w_qkv_nz,
++                    qw_c,
++                    kw_c,
++                    rope_packed,
++                    q_bnsd,
++                    k_bnsd,
++                    v_bnsd,
++                    item_rows=item_rows_i,
++                    row_offset=0,
++                    kv_seqlens=kv_list,
++                    eps=eps_val,
++                    q_scale=q_scale,
++                    zero_tail_rows=1,
++                )
++
++            # run_overlapped_two_half cleanly falls back "nslice" -> "ag" for B > 1.
++            if not fused_comm_ctx.run_overlapped_two_half(x_sp, _run_half_b, _run_serial_b):
++                return None
++
++            for idx in range(b_sz):
++                dst_i = out_2d[idx * item_rows_i : (idx + 1) * item_rows_i]
++                res_i = run_h3_fast_fa_from_bnsd(
++                    q_bnsd[idx : idx + 1],
++                    k_bnsd[idx : idx + 1],
++                    v_bnsd[idx : idx + 1],
++                    s_q=item_rows_i,
++                    s_kv=kv_list[idx],
++                    sm_scale=fa_scale,
++                    out_dst=dst_i,
++                )
++                if res_i is None:
++                    return None
++            eff_comm = "ag" if fused_comm_ctx.comm_mode() == "nslice" else fused_comm_ctx.comm_mode()
++            logger.info_once(
++                "MiniMaxH3Attention.forward_sp BATCHED fused MIX_AIC_1_2 QKV+RoPE+BNSD -> DAV_2201 FA active "
++                "(B=%d, item_rows=%d, M_full=%d, M_sp=%d, s_pad=%d, comm=%s, unit_scale=%s).",
++                b_sz,
++                item_rows_i,
++                m_full,
++                m_sp,
++                s_pad_b,
++                eff_comm,
++                use_unit_scale,
++            )
++            return out_2d
++
++        # Single-request SP path (B = 1): supports N-Slice overlap and shares Unified Block Scratch Arena.
++        laser_total = int(packed_total) if packed_total is not None else m_full
++        if laser_total < 256 or (laser_total % 256) != 0 or m_full > laser_total:
++            return None
++        if cu_seqlens.ndim != 1 or int(cu_seqlens.shape[0]) > 3:
++            return None
++        max_seqlen_int = int(max_seqlen)
++        if not 0 < max_seqlen_int <= m_full:
++            return None
++        kv_seqlen = min(max_seqlen_int, laser_total, m_full)
++        if kv_seqlen < 256 or not (laser_total - 256 < kv_seqlen <= m_full):
++            return None
++        if (
++            rope_table is None
++            or rope_table.ndim != 2
++            or int(rope_table.shape[0]) < m_full
++            or int(rope_table.shape[1]) != 96
++            or rope_table.device != x_sp.device
++            or rope_table.dtype != _BF16_DTYPE
++        ):
++            return None
++
++        try:
++            from vllm_omni.diffusion.attention.backends.flash_attn import run_h3_fast_fa_from_bnsd
++            from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_fa import is_h3_fast_fa_available
++            from vllm_omni.diffusion.models.minimax_h3.npu.h3_fused_qkv_rope_bnsd import (
++                is_h3_fused_qkv_rope_bnsd_available,
++                run_h3_fused_qkv_rope_bnsd,
++            )
++        except Exception:
++            return None
++
++        if not (is_h3_fast_fa_available(x_sp.device) and is_h3_fused_qkv_rope_bnsd_available(x_sp.device)):
++            return None
++
++        q_bnsd, k_bnsd, v_bnsd = fused_comm_ctx.get_batched_bnsd_buffers(
++            1,
++            self.num_heads,
++            laser_total,
++            x_sp.device,
++        )
++        out_2d_buf = fused_comm_ctx.get_out_2d_buf(
++            m_full,
++            self.num_heads * 128,
++            x_sp.dtype,
++            x_sp.device,
++        )
++        rope_c = rope_table if rope_table.is_contiguous() else rope_table[:m_full].contiguous()
++        qw_c = self.q_norm.weight if self.q_norm.weight.is_contiguous() else self.q_norm.weight.contiguous()
++        kw_c = self.k_norm.weight if self.k_norm.weight.is_contiguous() else self.k_norm.weight.contiguous()
++        w_qkv_nz = self.qkv_proj._mc2_w_kn
++        eps_val = float(self.q_norm.variance_epsilon)
++
++        ran_qkv = False
++        comm_label = fused_comm_ctx.comm_mode()
++        if comm_label == "nslice" and (m_full % 128) == 0:
++            try:
++                from vllm_omni.diffusion.models.minimax_h3.npu.h3_fused_qkv_rope_bnsd import (
++                    is_h3_fused_qkv_rope_bnsd_region_available,
++                    run_h3_fused_qkv_rope_bnsd_region,
++                )
++            except Exception:
++                is_h3_fused_qkv_rope_bnsd_region_available = None
++                run_h3_fused_qkv_rope_bnsd_region = None
++            num_qkv_nb = 3 * (self.num_heads // 2)
++            qkv_split_nb = _parse_int_env("H3_NPU_QKV_NSLICE_SPLIT", 6)
++            if (
++                is_h3_fused_qkv_rope_bnsd_region_available is not None
++                and run_h3_fused_qkv_rope_bnsd_region is not None
++                and is_h3_fused_qkv_rope_bnsd_region_available(x_sp.device)
++                and 0 <= qkv_split_nb <= num_qkv_nb
++            ):
++                def _run_qkv_p1(x_local: torch.Tensor) -> bool:
++                    return run_h3_fused_qkv_rope_bnsd_region(
++                        x_local,
++                        w_qkv_nz,
++                        qw_c,
++                        kw_c,
++                        rope_c,
++                        q_bnsd,
++                        k_bnsd,
++                        v_bnsd,
++                        m_total=m_full,
++                        kv_seqlen=kv_seqlen,
++                        eps=eps_val,
++                        q_scale=q_scale,
++                        zero_tail_rows=1,
++                        phase=1,
++                        split_nb=qkv_split_nb,
++                        my_rank=fused_comm_ctx.tp_rank,
++                    )
++
++                def _run_qkv_p2(x_full: torch.Tensor) -> bool:
++                    return run_h3_fused_qkv_rope_bnsd_region(
++                        x_full,
++                        w_qkv_nz,
++                        qw_c,
++                        kw_c,
++                        rope_c,
++                        q_bnsd,
++                        k_bnsd,
++                        v_bnsd,
++                        m_total=m_full,
++                        kv_seqlen=kv_seqlen,
++                        eps=eps_val,
++                        q_scale=q_scale,
++                        zero_tail_rows=1,
++                        phase=2,
++                        split_nb=qkv_split_nb,
++                        my_rank=fused_comm_ctx.tp_rank,
++                    )
++
++                ran_qkv = fused_comm_ctx.run_overlapped_nslice(x_sp, _run_qkv_p1, _run_qkv_p2)
++                if ran_qkv:
++                    comm_label = f"nslice(split={qkv_split_nb})"
++
++        if not ran_qkv:
++            if comm_label == "nslice":
++                comm_label = "ag"
++
++            def _run_half(x_half: torch.Tensor, shard_rank: int) -> bool:
++                return run_h3_fused_qkv_rope_bnsd(
++                    x_half,
++                    w_qkv_nz,
++                    qw_c,
++                    kw_c,
++                    rope_c,
++                    q_bnsd,
++                    k_bnsd,
++                    v_bnsd,
++                    row_offset=shard_rank * m_sp,
++                    s_q=m_full,
++                    kv_seqlen=kv_seqlen,
++                    eps=eps_val,
++                    q_scale=q_scale,
++                    zero_tail_rows=int(shard_rank == 1),
++                )
++
++            def _run_serial(x_full: torch.Tensor) -> bool:
++                return run_h3_fused_qkv_rope_bnsd(
++                    x_full,
++                    w_qkv_nz,
++                    qw_c,
++                    kw_c,
++                    rope_c,
++                    q_bnsd,
++                    k_bnsd,
++                    v_bnsd,
++                    row_offset=0,
++                    s_q=m_full,
++                    kv_seqlen=kv_seqlen,
++                    eps=eps_val,
++                    q_scale=q_scale,
++                    zero_tail_rows=1,
++                )
++
++            if not fused_comm_ctx.run_overlapped_two_half(x_sp, _run_half, _run_serial):
++                return None
++
++        out_2d = run_h3_fast_fa_from_bnsd(
++            q_bnsd,
++            k_bnsd,
++            v_bnsd,
++            s_q=m_full,
++            s_kv=kv_seqlen,
++            sm_scale=fa_scale,
++            out_dst=out_2d_buf,
++        )
++        if out_2d is not None:
++            logger.info_once(
++                "MiniMaxH3Attention.forward_sp fused MIX_AIC_1_2 QKV+RoPE+BNSD -> DAV_2201 FA active "
++                "(M_full=%d, M_sp=%d, kv=%d, s_pad=%d, comm=%s, unit_scale=%s).",
++                m_full,
++                m_sp,
++                kv_seqlen,
++                laser_total,
++                comm_label,
++                use_unit_scale,
++            )
++        return out_2d
++
++    def forward_sp(
++        self,
++        x_sp: torch.Tensor,
++        *,
++        hcom: str,
++        tp_world: int,
++        rope_table: torch.Tensor | None,
++        cu_seqlens: torch.Tensor,
++        max_seqlen: int,
++        packed_total: int | None = None,
++        num_requests: int = 1,
++        sp_seq_lens: list[int] | None = None,
++        video_layout: VideoTokenLayout | None = None,
++        vsa_prefix_segments: tuple[int, ...] = (),
++        reference_kv_state: MiniMaxH3ReferenceKVTier2State | None = None,
++        reference_kv_layer_index: int | None = None,
++        reference_kv_compact: bool = False,
++        vdn_window: VDNLayout | None = None,
++        torch_npu_mod: Any = None,
++        tp_group: Any = None,
++        out_rs_buf: torch.Tensor | None = None,
++        lcoc_runner: Any = None,
++        lcoc_out_arena: torch.Tensor | None = None,
++        fused_comm_ctx: H3FusedSPCommContext | None = None,
++        batch_item_rows: int | None = None,
++        batch_rope_tables: Sequence[torch.Tensor] | None = None,
++        batch_rope_packed: torch.Tensor | None = None,
++        batch_kv_seqlens: Sequence[int] | None = None,
++        batch_laser_totals: Sequence[int] | None = None,
++        batch_cu_seqlens: Sequence[torch.Tensor] | None = None,
++    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
++        """Sequence-parallel Ascend MC2 attention path.
++
++        Fuses ``AllGather + qkv_proj`` via single-stream ATB LCOC (``FRACTAL_NZ``/ND)
++        when enabled, or ``npu_all_gather_base_mm`` otherwise (or dual-stream overlapped
++        MIX_AIC_1_2 ``h3_fused_qkv_rope_bnsd`` -> ``h3_fast_fa`` when
++        ``H3_NPU_FUSED_QKV_BNSD=1``), and dispatches ``out_proj + ReduceScatter`` via
++        ``npu_mm_reduce_scatter_base`` (or NZ+RS).
++        """
++        if torch_npu_mod is None:
++            import torch_npu as torch_npu_mod
++
++        if not x_sp.is_contiguous():
++            x_sp = x_sp.contiguous()
++
++        out_2d: torch.Tensor | None = None
++        if getattr(self, "_use_fused_qkv_bnsd", False):
++            out_2d = self._try_fused_qkv_rope_fa_sp(
++                x_sp,
++                tp_world=tp_world,
++                tp_group=tp_group,
++                fused_comm_ctx=fused_comm_ctx,
++                rope_table=rope_table,
++                cu_seqlens=cu_seqlens,
++                max_seqlen=max_seqlen,
++                packed_total=packed_total,
++                num_requests=num_requests,
++                reference_kv_state=reference_kv_state,
++                reference_kv_compact=reference_kv_compact,
++                vdn_window=vdn_window,
++                batch_item_rows=batch_item_rows,
++                batch_rope_tables=batch_rope_tables,
++                batch_rope_packed=batch_rope_packed,
++                batch_kv_seqlens=batch_kv_seqlens,
++                batch_laser_totals=batch_laser_totals,
++                batch_cu_seqlens=batch_cu_seqlens,
++            )
++
++        if out_2d is None:
++            qkv: torch.Tensor | None = None
++            if lcoc_runner is not None and getattr(self, "_use_atb_lcoc", False):
++                qkv_n = int(self.qkv_proj.weight.shape[0])
++                total_rows = int(x_sp.shape[0]) * int(tp_world)
++                if (
++                    lcoc_out_arena is not None
++                    and lcoc_out_arena.dtype == x_sp.dtype
++                    and lcoc_out_arena.device == x_sp.device
++                    and int(lcoc_out_arena.numel()) >= total_rows * qkv_n
++                ):
++                    qkv_buf = lcoc_out_arena[: total_rows * qkv_n].view(total_rows, qkv_n)
++                else:
++                    qkv_buf = torch.empty((total_rows, qkv_n), dtype=x_sp.dtype, device=x_sp.device)
++                if lcoc_runner.all_gather_linear(
++                    x_sp,
++                    self.qkv_proj.weight,
++                    qkv_buf,
++                    op_tag="qkv",
++                    is_nz=bool(getattr(self, "_qkv_lcoc_nz", False)),
++                ):
++                    qkv = qkv_buf
++            if qkv is None:
++                agmm_comm_mode = getattr(self, "_mc2_agmm_comm_mode", None)
++                qkv_nz_only_aiv = bool(getattr(self, "_qkv_mc2_is_nz", False)) and agmm_comm_mode != "aiv"
++                if hasattr(self.qkv_proj, "_mc2_w_kn") and not qkv_nz_only_aiv:
++                    agmm_comm_turn = int(getattr(self, "_mc2_agmm_comm_turn", 0))
++                    agmm_gather_out = getattr(self, "_mc2_agmm_gather_output", None)
++                    if agmm_comm_mode:
++                        go_flag = (agmm_comm_mode == "aiv") if agmm_gather_out is None else bool(agmm_gather_out)
++                        qkv = torch_npu_mod.npu_all_gather_base_mm(
++                            x_sp,
++                            self.qkv_proj._mc2_w_kn,
++                            hcom,
++                            tp_world,
++                            gather_index=0,
++                            gather_output=go_flag,
++                            comm_turn=agmm_comm_turn,
++                            comm_mode=agmm_comm_mode,
++                        )[0]
++                    else:
++                        go_flag = False if agmm_gather_out is None else bool(agmm_gather_out)
++                        qkv = torch_npu_mod.npu_all_gather_base_mm(
++                            x_sp,
++                            self.qkv_proj._mc2_w_kn,
++                            hcom,
++                            tp_world,
++                            gather_index=0,
++                            gather_output=go_flag,
++                            comm_turn=agmm_comm_turn,
++                        )[0]
++                elif tp_group is not None:
++                    total_rows = int(x_sp.shape[0]) * int(tp_world)
++                    ag_buf = torch.empty((total_rows, int(x_sp.shape[1])), dtype=x_sp.dtype, device=x_sp.device)
++                    dist.all_gather_into_tensor(ag_buf, x_sp, group=tp_group)
++                    qkv = F.linear(ag_buf, self.qkv_proj.weight)
++                else:
++                    raise RuntimeError("MiniMaxH3Attention.forward_sp fallback requires _mc2_w_kn or tp_group")
++            total = int(qkv.shape[0])
++            if reference_kv_compact:
++                if reference_kv_state is None or reference_kv_layer_index is None:
++                    raise RuntimeError("compacted reference KV requires state and layer index")
++                reference_kv_state.record_projection_skip(
++                    reference_kv_layer_index,
++                    reference_kv_state.local_sequence_rows,
++                    projected_rows=total,
++                )
++
++            if (
++                batch_item_rows is not None
++                and batch_rope_tables is not None
++                and batch_kv_seqlens is not None
++            ):
++                batch_size = len(batch_rope_tables)
++                if batch_size < 1 or len(batch_kv_seqlens) != batch_size or total != batch_size * int(batch_item_rows):
++                    raise ValueError(
++                        f"batched forward_sp mismatch: total={total}, batch_size={batch_size}, "
++                        f"item_rows={batch_item_rows}, kv_seqlens={len(batch_kv_seqlens)}"
++                    )
++                item_rows = int(batch_item_rows)
++                out_2d = torch.empty(
++                    (total, self.num_heads * self.head_dim),
++                    dtype=qkv.dtype,
++                    device=qkv.device,
++                )
++                run_fused_laser: Any = None
++                try:
++                    from vllm_omni.diffusion.attention.backends.flash_attn import run_fused_qkv_laser_npu
++
++                    run_fused_laser = run_fused_qkv_laser_npu
++                except Exception:
++                    run_fused_laser = None
++
++                for item_idx in range(batch_size):
++                    row_start = item_idx * item_rows
++                    row_end = row_start + item_rows
++                    qkv_i = qkv[row_start:row_end]
++                    dst_i = out_2d[row_start:row_end]
++                    rope_i = batch_rope_tables[item_idx]
++                    kv_i = int(batch_kv_seqlens[item_idx])
++                    laser_total_i = (
++                        int(batch_laser_totals[item_idx]) if batch_laser_totals is not None else item_rows
++                    )
++                    cu_i = (
++                        batch_cu_seqlens[item_idx]
++                        if batch_cu_seqlens is not None
++                        else (
++                            torch.tensor([0, kv_i, laser_total_i], dtype=torch.int32, device=qkv.device)
++                            if kv_i < laser_total_i
++                            else torch.tensor([0, laser_total_i], dtype=torch.int32, device=qkv.device)
++                        )
++                    )
++                    item_done = False
++                    if run_fused_laser is not None:
++                        resolved_kv_i = self._resolve_fused_qkv_laser_kv_seqlen(
++                            qkv_i,
++                            rope_table=rope_i,
++                            cu_seqlens=cu_i,
++                            max_seqlen=kv_i,
++                            packed_total=laser_total_i,
++                            num_requests=1,
++                            reference_kv_state=None,
++                            reference_kv_compact=False,
++                            vdn_window=None,
++                        )
++                        if resolved_kv_i is not None:
++                            try:
++                                fused_kwargs_i: dict[str, Any] = {
++                                    "num_heads": self.num_heads,
++                                    "kv_seqlen": resolved_kv_i,
++                                    "eps": float(self.q_norm.variance_epsilon),
++                                    "softmax_scale": float(self.softmax_scale),
++                                    "laser_input_scale": MINIMAX_H3_LASER_INPUT_SCALE,
++                                    "out_dst": dst_i,
++                                }
++                                if laser_total_i != item_rows:
++                                    fused_kwargs_i["laser_total"] = laser_total_i
++                                res_i = run_fused_laser(
++                                    qkv_i,
++                                    self.q_norm.weight,
++                                    self.k_norm.weight,
++                                    rope_i,
++                                    **fused_kwargs_i,
++                                )
++                                item_done = res_i is not None
++                            except Exception as exc:
++                                warn_fn = getattr(logger, "warning_once", logger.warning)
++                                warn_fn(
++                                    "MiniMaxH3Attention.forward_sp batched fused QKV->Laser failed on item %d "
++                                    "(%s: %s); falling back to standard QK-Norm/RoPE + packed attention.",
++                                    item_idx,
++                                    type(exc).__name__,
++                                    exc,
++                                )
++                    if not item_done:
++                        qkv_fb = qkv_i
++                        rope_fb = rope_i
++                        if laser_total_i > item_rows:
++                            pad_rows = laser_total_i - item_rows
++                            qkv_fb = F.pad(qkv_i, (0, 0, 0, pad_rows))
++                            if rope_fb is not None and int(rope_fb.shape[0]) == item_rows:
++                                rot_cols = int(rope_fb.shape[1])
++                                half = rot_cols // 2
++                                id_pad = torch.cat(
++                                    (
++                                        rope_fb.new_ones((pad_rows, half)),
++                                        rope_fb.new_zeros((pad_rows, rot_cols - half)),
++                                    ),
++                                    dim=-1,
++                                )
++                                rope_fb = torch.cat((rope_fb, id_pad), dim=0)
++                        q_i, k_i, v_i, _, _ = self._norm_rope_qkv(qkv_fb, rope_fb, None)
++                        out_i = self._run_packed_attention(
++                            q_i,
++                            k_i,
++                            v_i,
++                            cu_seqlens=cu_i,
++                            max_seqlen=kv_i,
++                            packed_total=laser_total_i,
++                            num_requests=1,
++                            video_layout=None,
++                            vsa_prefix_segments=(),
++                            gate_compress=None,
++                            reference_kv_state=None,
++                            reference_kv_layer_index=None,
++                            reference_kv_compact=False,
++                            vdn_window=None,
++                        )
++                        if laser_total_i > item_rows:
++                            out_i = out_i[:item_rows]
++                        dst_i.copy_(out_i.reshape(item_rows, self.num_heads * self.head_dim))
++            else:
++                kv_seqlen = self._resolve_fused_qkv_laser_kv_seqlen(
++                    qkv,
++                    rope_table=rope_table,
++                    cu_seqlens=cu_seqlens,
++                    max_seqlen=max_seqlen,
++                    packed_total=packed_total,
++                    num_requests=num_requests,
++                    reference_kv_state=reference_kv_state,
++                    reference_kv_compact=reference_kv_compact,
++                    vdn_window=vdn_window,
++                )
++                if kv_seqlen is not None:
++                    try:
++                        from vllm_omni.diffusion.attention.backends.flash_attn import run_fused_qkv_laser_npu
++
++                        laser_total = int(packed_total) if packed_total is not None else total
++                        fused_laser_kwargs: dict[str, Any] = {
++                            "num_heads": self.num_heads,
++                            "kv_seqlen": kv_seqlen,
++                            "eps": float(self.q_norm.variance_epsilon),
++                            "softmax_scale": float(self.softmax_scale),
++                            "laser_input_scale": MINIMAX_H3_LASER_INPUT_SCALE,
++                        }
++                        if laser_total != total:
++                            fused_laser_kwargs["laser_total"] = laser_total
++                        out_2d = run_fused_qkv_laser_npu(
++                            qkv,
++                            self.q_norm.weight,
++                            self.k_norm.weight,
++                            rope_table,
++                            **fused_laser_kwargs,
++                        )
++                    except Exception as exc:
++                        warn_fn = getattr(logger, "warning_once", logger.warning)
++                        warn_fn(
++                            "MiniMaxH3Attention.forward_sp fused QKV->Laser path failed (%s: %s); "
++                            "falling back to standard QK-Norm/RoPE + packed attention.",
++                            type(exc).__name__,
++                            exc,
++                        )
++                        out_2d = None
++
++                if out_2d is None:
++                    fallback_total = int(packed_total) if packed_total is not None else total
++                    qkv_fb = qkv
++                    rope_fb = rope_table
++                    if fallback_total > total:
++                        pad_rows = fallback_total - total
++                        qkv_fb = F.pad(qkv, (0, 0, 0, pad_rows))
++                        if rope_fb is not None and int(rope_fb.shape[0]) == total:
++                            rot_cols = int(rope_fb.shape[1])
++                            half = rot_cols // 2
++                            id_pad = torch.cat(
++                                (
++                                    rope_fb.new_ones((pad_rows, half)),
++                                    rope_fb.new_zeros((pad_rows, rot_cols - half)),
++                                ),
++                                dim=-1,
++                            )
++                            rope_fb = torch.cat((rope_fb, id_pad), dim=0)
++                    q, k, v, _, _ = self._norm_rope_qkv(qkv_fb, rope_fb, vdn_window)
++                    out = self._run_packed_attention(
++                        q,
++                        k,
++                        v,
++                        cu_seqlens=cu_seqlens,
++                        max_seqlen=max_seqlen,
++                        packed_total=fallback_total,
++                        num_requests=num_requests,
++                        video_layout=video_layout,
++                        vsa_prefix_segments=vsa_prefix_segments,
++                        gate_compress=None,
++                        reference_kv_state=reference_kv_state,
++                        reference_kv_layer_index=reference_kv_layer_index,
++                        reference_kv_compact=reference_kv_compact,
++                        vdn_window=vdn_window,
++                    )
++                    if fallback_total > total:
++                        out = out[:total]
++                    out_2d = out.reshape(total, self.num_heads * self.head_dim)
++        if not out_2d.is_contiguous():
++            out_2d = out_2d.contiguous()
++        if (
++            os.environ.get("H3_NPU_FUSED_ROWPROJ_MOD", "0") == "1"
++            and os.environ.get("H3_NPU_FUSE_BLOCK_BOUNDARY", "1") == "1"
++            and getattr(self, "_use_fused_rowproj_mod", False)
++            and hasattr(self.out_proj, "_mc2_w_kn")
++            and fused_comm_ctx is not None
++            and tp_world == 2
++        ):
++            pair = fused_comm_ctx.run_overlapped_rowproj_p2p(out_2d, self.out_proj._mc2_w_kn)
++            if pair is not None:
++                logger.info_once(
++                    "MiniMaxH3Attention.forward_sp Breakthrough A3 active "
++                    "(20-AIC OUT GEMM + overlapped P2P -> Add2 mod, M_full=%d, K=%d, N=%d).",
++                    int(out_2d.shape[0]),
++                    int(out_2d.shape[1]),
++                    int(self.out_proj._mc2_w_kn.shape[1]),
++                )
++                return pair
++        if getattr(self, "_mc2_out_nz_rs", False):
++            if tp_group is not None:
++                out_full = F.linear(out_2d, self.out_proj.weight)
++                if not out_full.is_contiguous():
++                    out_full = out_full.contiguous()
++                expected_shape = (out_full.shape[0] // tp_world, out_full.shape[1])
++                if (
++                    out_rs_buf is not None
++                    and out_rs_buf.shape == expected_shape
++                    and out_rs_buf.dtype == out_full.dtype
++                    and out_rs_buf.device == out_full.device
++                    and out_rs_buf.is_contiguous()
++                ):
++                    out_sp = out_rs_buf
++                else:
++                    out_sp = torch.empty(expected_shape, dtype=out_full.dtype, device=out_full.device)
++                dist.reduce_scatter_tensor(out_sp, out_full, op=dist.ReduceOp.SUM, group=tp_group)
++                return out_sp
++            if not hasattr(self.out_proj, "_mc2_w_kn"):
++                raise RuntimeError("MiniMaxH3Attention.forward_sp requires tp_group when _mc2_out_nz_rs is enabled")
++        mmrs_comm_mode = getattr(self, "_mc2_mmrs_comm_mode", None)
++        mmrs_comm_turn = int(getattr(self, "_mc2_mmrs_comm_turn", 0))
++        if mmrs_comm_mode:
++            return torch_npu_mod.npu_mm_reduce_scatter_base(
++                out_2d,
++                self.out_proj._mc2_w_kn,
++                hcom,
++                tp_world,
++                reduce_op="sum",
++                comm_turn=mmrs_comm_turn,
++                comm_mode=mmrs_comm_mode,
++            )
++        return torch_npu_mod.npu_mm_reduce_scatter_base(
++            out_2d,
++            self.out_proj._mc2_w_kn,
++            hcom,
++            tp_world,
++            reduce_op="sum",
++            comm_turn=mmrs_comm_turn,
++        )
++
+     def forward(
+         self,
+         x: torch.Tensor,
+@@ -614,13 +2032,275 @@ class MiniMaxH3MLP(nn.Module):
+             quant_config=quant_config,
+             prefix=f"{prefix}.fc2",
+         )
++        # Set to True by MiniMaxH3DiTModel._prepare_mc2_sp() when fc1 runs via
++        # torch_npu.npu_linear on contiguous ND weights (beats F.linear(NZ) on A3).
++        self._fc1_use_npu_linear: bool = False
++
++    def _run_fused_fc1_padded(self, x_2d: torch.Tensor) -> torch.Tensor:
++        """Run fused MIX_AIC_1_2 FC1+SwiGLU on arbitrary ``M >= 1`` (zero-padding to 64 rows if needed)."""
++        from vllm_omni.diffusion.models.minimax_h3.npu.h3_fused_fc1_swiglu import run_h3_fused_fc1_swiglu
++
++        w_nz = self.fc1._fused_w_kn_nz
++        if not x_2d.is_contiguous():
++            x_2d = x_2d.contiguous()
++        m_dim = int(x_2d.shape[0])
++        n_out = int(w_nz.shape[1]) // 2
++        m_pad = ((m_dim + 63) // 64) * 64
++        x_in = F.pad(x_2d, (0, 0, 0, m_pad - m_dim)).contiguous() if m_pad > m_dim else x_2d
++        out_buf = torch.empty((m_pad, n_out), dtype=x_in.dtype, device=x_in.device)
++        if not run_h3_fused_fc1_swiglu(x_in, w_nz, out_buf):
++            raise RuntimeError("h3_fused_fc1_swiglu launch failed while interleaved _fused_w_kn_nz is active")
++        return out_buf[:m_dim].contiguous() if m_pad > m_dim else out_buf
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
++        if hasattr(self.fc1, "_fused_w_kn_nz"):
++            orig_shape = x.shape[:-1]
++            x_2d = x.reshape(-1, int(x.shape[-1]))
++            hidden = self._run_fused_fc1_padded(x_2d).reshape(*orig_shape, -1)
++            out, _ = self.fc2(hidden)
++            return out
+         hidden, _ = self.fc1(x)
+         hidden = self.act_fn(hidden)
+         out, _ = self.fc2(hidden)
+         return out
+ 
++    def forward_sp(
++        self,
++        x_sp: torch.Tensor,
++        *,
++        hcom: str,
++        tp_group: Any,
++        tp_world: int,
++        fc1_ag_buf: torch.Tensor | None,
++        lcoc_runner: Any = None,
++        lcoc_out_arena: torch.Tensor | None = None,
++        fused_comm_ctx: H3FusedSPCommContext | None = None,
++        torch_npu_mod: Any = None,
++        batch_item_rows: int | None = None,
++    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
++        """Sequence-parallel hybrid MLP path for Ascend MC2.
++
++        Uses dual-stream overlapped MIX_AIC_1_2 fused ``FC1+SwiGLU`` when
++        ``H3_NPU_FUSED_FC1_SWIGLU=1``, single-stream ATB LCOC ``ALL_GATHER_LINEAR``
++        when enabled, or ``npu_all_gather_base_mm`` / ``all_gather + linear`` +
++        ``act_fn``, then fused ``fc2 + ReduceScatter`` via
++        ``npu_mm_reduce_scatter_base``.
++        """
++        if torch_npu_mod is None:
++            import torch_npu as torch_npu_mod
++
++        if not x_sp.is_contiguous():
++            x_sp = x_sp.contiguous()
++        hidden: torch.Tensor | None = None
++        swiglu_done = False
++
++        if hasattr(self.fc1, "_fused_w_kn_nz"):
++            from vllm_omni.diffusion.models.minimax_h3.npu.h3_fused_fc1_swiglu import run_h3_fused_fc1_swiglu
++
++            w_nz = self.fc1._fused_w_kn_nz
++            m_sp, k_dim = int(x_sp.shape[0]), int(x_sp.shape[1])
++            m_full = m_sp * int(tp_world)
++            n_out = int(w_nz.shape[1]) // 2
++            if (
++                os.environ.get("H3_NPU_FUSED_FC1_SWIGLU", "0") == "1"
++                and fused_comm_ctx is not None
++                and tp_world == 2
++                and tp_group is not None
++                and m_sp > 0
++                and (m_sp % 64) == 0
++                and (k_dim % 128) == 0
++                and (n_out % 128) == 0
++            ):
++                out_full = fused_comm_ctx.get_fc1_out_buf(m_full, n_out, x_sp.dtype, x_sp.device)
++                comm_label = fused_comm_ctx.comm_mode()
++
++                if batch_item_rows is None and comm_label == "nslice" and (m_full % 128) == 0:
++                    try:
++                        from vllm_omni.diffusion.models.minimax_h3.npu.h3_fused_fc1_swiglu import (
++                            is_h3_fused_fc1_swiglu_region_available,
++                            run_h3_fused_fc1_swiglu_region,
++                        )
++                    except Exception:
++                        is_h3_fused_fc1_swiglu_region_available = None
++                        run_h3_fused_fc1_swiglu_region = None
++                    num_fc1_nb = n_out // 128
++                    fc1_split_nb = _parse_int_env("H3_NPU_FC1_NSLICE_SPLIT", 4)
++                    if (
++                        is_h3_fused_fc1_swiglu_region_available is not None
++                        and run_h3_fused_fc1_swiglu_region is not None
++                        and is_h3_fused_fc1_swiglu_region_available(x_sp.device)
++                        and 0 <= fc1_split_nb <= num_fc1_nb
++                    ):
++                        def _run_fc1_p1(x_local: torch.Tensor) -> bool:
++                            return run_h3_fused_fc1_swiglu_region(
++                                x_local,
++                                w_nz,
++                                out_full,
++                                m_total=m_full,
++                                phase=1,
++                                split_nb=fc1_split_nb,
++                                my_rank=fused_comm_ctx.tp_rank,
++                            )
++
++                        def _run_fc1_p2(x_full: torch.Tensor) -> bool:
++                            return run_h3_fused_fc1_swiglu_region(
++                                x_full,
++                                w_nz,
++                                out_full,
++                                m_total=m_full,
++                                phase=2,
++                                split_nb=fc1_split_nb,
++                                my_rank=fused_comm_ctx.tp_rank,
++                            )
++
++                        if fused_comm_ctx.run_overlapped_nslice(x_sp, _run_fc1_p1, _run_fc1_p2):
++                            logger.info_once(
++                                "MiniMaxH3MLP.forward_sp fused MIX_AIC_1_2 FC1+SwiGLU active "
++                                "(M_full=%d, M_sp=%d, K=%d, N_out=%d, comm=nslice(split=%d)).",
++                                m_full,
++                                m_sp,
++                                k_dim,
++                                n_out,
++                                fc1_split_nb,
++                            )
++                            hidden = out_full
++                            swiglu_done = True
++
++                if not swiglu_done:
++                    def _run_fc1_half(x_half: torch.Tensor, shard_rank: int) -> bool:
++                        out_slice = out_full[shard_rank * m_sp : (shard_rank + 1) * m_sp]
++                        return run_h3_fused_fc1_swiglu(x_half, w_nz, out_slice)
++
++                    def _run_fc1_serial(x_full: torch.Tensor) -> bool:
++                        return run_h3_fused_fc1_swiglu(x_full, w_nz, out_full)
++
++                    if fused_comm_ctx.run_overlapped_two_half(x_sp, _run_fc1_half, _run_fc1_serial):
++                        eff_comm = "ag" if comm_label == "nslice" else comm_label
++                        logger.info_once(
++                            "MiniMaxH3MLP.forward_sp fused MIX_AIC_1_2 FC1+SwiGLU active "
++                            "(M_full=%d, M_sp=%d, K=%d, N_out=%d, comm=%s).",
++                            m_full,
++                            m_sp,
++                            k_dim,
++                            n_out,
++                            eff_comm,
++                        )
++                        hidden = out_full
++                        swiglu_done = True
++            if not swiglu_done:
++                ag_buf = (
++                    fused_comm_ctx.get_ag_x_full(m_full, k_dim, x_sp.dtype, x_sp.device)
++                    if fused_comm_ctx is not None
++                    else (
++                        fc1_ag_buf
++                        if fc1_ag_buf is not None
++                        else torch.empty((m_full, k_dim), dtype=x_sp.dtype, device=x_sp.device)
++                    )
++                )
++                dist.all_gather_into_tensor(ag_buf, x_sp, group=tp_group)
++                hidden = self._run_fused_fc1_padded(ag_buf)
++                swiglu_done = True
++
++        if hidden is None and lcoc_runner is not None and getattr(self, "_use_atb_lcoc", False):
++            fc1_n = int(self.fc1.weight.shape[0])
++            total_rows = int(x_sp.shape[0]) * int(tp_world)
++            if (
++                lcoc_out_arena is not None
++                and lcoc_out_arena.dtype == x_sp.dtype
++                and lcoc_out_arena.device == x_sp.device
++                and int(lcoc_out_arena.numel()) >= total_rows * fc1_n
++            ):
++                fc1_buf = lcoc_out_arena[: total_rows * fc1_n].view(total_rows, fc1_n)
++            else:
++                fc1_buf = torch.empty((total_rows, fc1_n), dtype=x_sp.dtype, device=x_sp.device)
++            if lcoc_runner.all_gather_linear(
++                x_sp,
++                self.fc1.weight,
++                fc1_buf,
++                op_tag="fc1",
++                is_nz=bool(getattr(self, "_fc1_lcoc_nz", False)),
++            ):
++                hidden = fc1_buf
++        if hidden is None and getattr(self, "_mc2_agmm_fc1", False) and hasattr(self.fc1, "_mc2_w_kn"):
++            agmm_comm_mode = getattr(self, "_mc2_agmm_comm_mode", None)
++            agmm_comm_turn = int(getattr(self, "_mc2_agmm_comm_turn", 0))
++            agmm_gather_out = getattr(self, "_mc2_agmm_gather_output", None)
++            if agmm_comm_mode:
++                go_flag = (agmm_comm_mode == "aiv") if agmm_gather_out is None else bool(agmm_gather_out)
++                hidden = torch_npu_mod.npu_all_gather_base_mm(
++                    x_sp,
++                    self.fc1._mc2_w_kn,
++                    hcom,
++                    tp_world,
++                    gather_index=0,
++                    gather_output=go_flag,
++                    comm_turn=agmm_comm_turn,
++                    comm_mode=agmm_comm_mode,
++                )[0]
++            else:
++                go_flag = False if agmm_gather_out is None else bool(agmm_gather_out)
++                hidden = torch_npu_mod.npu_all_gather_base_mm(
++                    x_sp,
++                    self.fc1._mc2_w_kn,
++                    hcom,
++                    tp_world,
++                    gather_index=0,
++                    gather_output=go_flag,
++                    comm_turn=agmm_comm_turn,
++                )[0]
++        if hidden is None:
++            ag_buf = fc1_ag_buf
++            if ag_buf is None:
++                total_rows = int(x_sp.shape[0]) * int(tp_world)
++                ag_buf = torch.empty((total_rows, int(x_sp.shape[1])), dtype=x_sp.dtype, device=x_sp.device)
++            dist.all_gather_into_tensor(ag_buf, x_sp, group=tp_group)
++            if getattr(self, "_fc1_use_npu_linear", False) and callable(getattr(torch_npu_mod, "npu_linear", None)):
++                hidden = torch_npu_mod.npu_linear(ag_buf, self.fc1.weight)
++            else:
++                hidden = F.linear(ag_buf, self.fc1.weight)
++        if not swiglu_done:
++            hidden = self.act_fn(hidden)
++        if not hidden.is_contiguous():
++            hidden = hidden.contiguous()
++        if (
++            os.environ.get("H3_NPU_FUSED_ROWPROJ_MOD", "0") == "1"
++            and os.environ.get("H3_NPU_FUSE_BLOCK_BOUNDARY", "1") == "1"
++            and getattr(self, "_use_fused_rowproj_mod", False)
++            and hasattr(self.fc2, "_mc2_w_kn")
++            and fused_comm_ctx is not None
++            and tp_world == 2
++        ):
++            pair = fused_comm_ctx.run_overlapped_rowproj_p2p(hidden, self.fc2._mc2_w_kn)
++            if pair is not None:
++                logger.info_once(
++                    "MiniMaxH3MLP.forward_sp Breakthrough A3 active "
++                    "(20-AIC FC2 GEMM + overlapped P2P -> Add2 mod, M_full=%d, K=%d, N=%d).",
++                    int(hidden.shape[0]),
++                    int(hidden.shape[1]),
++                    int(self.fc2._mc2_w_kn.shape[1]),
++                )
++                return pair
++        mmrs_comm_mode = getattr(self, "_mc2_mmrs_comm_mode", None)
++        mmrs_comm_turn = int(getattr(self, "_mc2_mmrs_comm_turn", 0))
++        if mmrs_comm_mode:
++            return torch_npu_mod.npu_mm_reduce_scatter_base(
++                hidden,
++                self.fc2._mc2_w_kn,
++                hcom,
++                tp_world,
++                reduce_op="sum",
++                comm_turn=mmrs_comm_turn,
++                comm_mode=mmrs_comm_mode,
++            )
++        return torch_npu_mod.npu_mm_reduce_scatter_base(
++            hidden,
++            self.fc2._mc2_w_kn,
++            hcom,
++            tp_world,
++            reduce_op="sum",
++            comm_turn=mmrs_comm_turn,
++        )
++
+ 
+ class MiniMaxH3AdalnProj(nn.Module):
+     """SiLU + zero-init linear over unique condition embeddings.
+@@ -651,8 +2331,24 @@ class MiniMaxH3AdalnProj(nn.Module):
+         self._offload_weights = adaln_cache is not None and adaln_cache.offload_weights
+         self._weight_stager: PinnedModuleStager | None = None
+         self._host_signature: tuple[Any, ...] | None = None
++        self._static_adaln_table: torch.Tensor | None = None
++        self._weights_freed: bool = False
+         if self._offload_weights and quant_config is not None:
+             raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
++        # NPU-only opt-in: keep the first main-block AdaLN projections on
++        # the surrounding native load device; all other projections stay host.
++        if self._offload_weights and current_omni_platform.is_npu():
++            raw = os.environ.get("H3_ADALN_RESIDENT_PREFIX_LAYERS", "0")
++            try:
++                resident_layers = int(raw)
++            except ValueError as exc:
++                raise ValueError("H3_ADALN_RESIDENT_PREFIX_LAYERS must be an integer") from exc
++            if not 0 <= resident_layers <= arch.num_layers:
++                raise ValueError("H3_ADALN_RESIDENT_PREFIX_LAYERS must be between 0 and num_layers")
++            parts = prefix.split(".")
++            if len(parts) == 3 and parts[0] == "blocks" and parts[2] == "adaln_proj" and parts[1].isdecimal():
++                if int(parts[1]) < resident_layers:
++                    self._offload_weights = False
+         self._cache_name = prefix + ".linear"
+         self.expand_ratio = expand_ratio
+         self.modality_num = modality_num
+@@ -673,8 +2369,10 @@ class MiniMaxH3AdalnProj(nn.Module):
+     def _apply(self, fn, recurse=True):
+         self._weight_stager = None
+         self._host_signature = None
++        if self._static_adaln_table is not None:
++            self._static_adaln_table = fn(self._static_adaln_table)
+         if self._adaln_cache is not None:
+-            self._adaln_cache.clear()
++            self._adaln_cache.clear(clear_static=not self._weights_freed)
+         if not self._offload_weights:
+             return super()._apply(fn, recurse=recurse)
+ 
+@@ -684,6 +2382,80 @@ class MiniMaxH3AdalnProj(nn.Module):
+ 
+         return super()._apply(keep_on_host, recurse=recurse)
+ 
++    def clear_static_table(self) -> None:
++        self._static_adaln_table = None
++        self._weights_freed = False
++
++    @torch.no_grad()
++    def precompute_static_table(
++        self,
++        t_embs: torch.Tensor,
++        *,
++        free_weights: bool = True,
++    ) -> tuple[torch.Tensor, int]:
++        """Precompute exact BF16 AdaLN outputs for fixed timesteps on ``t_embs.device``.
++
++        Executes row-by-row (M=1) through ``self.linear`` so TP ``ColumnParallelLinear``
++        all_gather collectives and numerical rounding stay bit-exact with runtime.
++        When ``free_weights`` is True, immediately releases the linear weights to empty
++        0-element CPU tensors to reclaim both NPU HBM and Host RAM.
++
++        Returns ``(table [N_t, out_features] bf16, freed_bytes)``.
++        """
++        if self._weights_freed:
++            if self._static_adaln_table is not None:
++                return self._static_adaln_table, 0
++            raise RuntimeError(f"{self._cache_name}: cannot precompute after weights were already freed")
++
++        device = t_embs.device
++        self._weight_stager = None
++        self._host_signature = None
++
++        orig_param_devices: list[tuple[nn.Parameter, torch.device]] | None = None
++        orig_buffer_devices: list[tuple[torch.Tensor, torch.device]] | None = None
++        if not free_weights:
++            orig_param_devices = [(p, p.device) for p in self.linear.parameters()]
++            orig_buffer_devices = [(b, b.device) for b in self.linear.buffers()]
++
++        for p in self.linear.parameters():
++            if p.device != device:
++                p.data = p.data.to(device)
++        for b in self.linear.buffers():
++            if b.device != device:
++                b.data = b.data.to(device)
++
++        rows: list[torch.Tensor] = []
++        for idx in range(int(t_embs.shape[0])):
++            x = nn.functional.silu(t_embs[idx : idx + 1]).to(_BF16_DTYPE)
++            out = self.linear(x)[0]
++            rows.append(out.detach())
++        table = (
++            torch.cat(rows, dim=0)
++            .view(int(t_embs.shape[0]), self.modality_num, self.expand_ratio, self.hidden_size)
++            .permute(0, 2, 1, 3)
++            .contiguous()
++        )
++
++        freed_bytes = 0
++        if free_weights:
++            for p in self.linear.parameters():
++                freed_bytes += p.numel() * p.element_size()
++                p.data = torch.empty(0, dtype=p.dtype, device="cpu")
++            self._offload_weights = False
++            self._weights_freed = True
++        else:
++            if orig_param_devices is not None:
++                for p, orig_dev in orig_param_devices:
++                    if p.device != orig_dev:
++                        p.data = p.data.to(orig_dev)
++            if orig_buffer_devices is not None:
++                for b, orig_dev in orig_buffer_devices:
++                    if b.device != orig_dev:
++                        b.data = b.data.to(orig_dev)
++
++        self._static_adaln_table = table
++        return table, freed_bytes
++
+     def _offload_signature(self) -> tuple[Any, ...] | None:
+         assert self._adaln_cache is not None
+         try:
+@@ -696,8 +2468,8 @@ class MiniMaxH3AdalnProj(nn.Module):
+     def _prepare_weight_stager(self, device: torch.device) -> None:
+         if not self._offload_weights:
+             return
+-        if device.type != "cuda" or torch.is_grad_enabled() or torch.compiler.is_compiling():
+-            raise RuntimeError("MiniMax H3 AdaLN offload requires eager CUDA inference")
++        if device.type not in {"cuda", "npu"} or torch.is_grad_enabled() or torch.compiler.is_compiling():
++            raise RuntimeError("MiniMax H3 AdaLN offload requires eager CUDA or NPU inference")
+         assert self._adaln_cache is not None
+         if self._adaln_cache._has_forward_hooks(self.linear):
+             raise RuntimeError("MiniMax H3 AdaLN offload does not support projection forward hooks")
+@@ -715,9 +2487,14 @@ class MiniMaxH3AdalnProj(nn.Module):
+             self._host_signature = self._offload_signature()
+ 
+     def _project(self, t_emb: torch.Tensor) -> torch.Tensor:
+-        self._prepare_weight_stager(t_emb.device)
++        if self._weights_freed:
++            raise RuntimeError(
++                f"{self._cache_name}: AdaLN weights were freed by H3_NPU_ADALN_PRECOMPUTE_FREE=1 "
++                "for the fixed PDD schedule, but forward received an uncached/unexpected timestep."
++            )
+ 
+         def project() -> torch.Tensor:
++            self._prepare_weight_stager(t_emb.device)
+             x = nn.functional.silu(t_emb)
+             if self._weight_stager is None:
+                 return self.linear(x.to(_BF16_DTYPE))[0]
+@@ -742,6 +2519,17 @@ class MiniMaxH3AdalnProj(nn.Module):
+ 
+     def forward(self, t_emb: torch.Tensor) -> tuple[torch.Tensor, ...]:
+         """t_emb: [M, t_dim] -> expand_ratio tensors of [M*modality_num, H]."""
++        static_table = self._static_adaln_table
++        if static_table is not None:
++            cache = self._adaln_cache
++            if cache is not None:
++                static_idx = cache._static_active_index
++                if static_idx is not None:
++                    if isinstance(static_idx, int):
++                        return tuple(static_table[static_idx].unbind(0))
++                    x = static_table.index_select(0, static_idx)
++                    x = x.permute(1, 0, 2, 3).contiguous().view(self.expand_ratio, -1, self.hidden_size)
++                    return tuple(x.unbind(0))
+         use_cache_boundary = self._adaln_cache is not None and (
+             self._adaln_cache.max_bytes > 0 or self._offload_weights
+         )
+@@ -796,6 +2584,7 @@ class MiniMaxH3DiTBlock(nn.Module):
+             prefix=f"{prefix}.adaln_proj",
+             adaln_cache=adaln_cache,
+         )
++        self._mc2_sp_ready: bool = False
+ 
+     def forward(
+         self,
+@@ -868,3 +2657,152 @@ class MiniMaxH3DiTBlock(nn.Module):
+         residual = x
+         h = self.mlp(h)
+         return indexed_gate(residual, gate_mlp, h, combined_indices)
++
++    def forward_sp(
++        self,
++        x_sp: torch.Tensor,
++        idx_sp: torch.Tensor,
++        *,
++        t_emb: torch.Tensor,
++        rope_table: torch.Tensor,
++        cu_seqlens: torch.Tensor,
++        max_seqlen: int,
++        packed_total: int,
++        hcom: str,
++        tp_group: Any,
++        tp_world: int,
++        fc1_ag_buf: torch.Tensor | None,
++        out_rs_buf: torch.Tensor | None = None,
++        lcoc_runner: Any = None,
++        lcoc_out_arena: torch.Tensor | None = None,
++        fused_comm_ctx: H3FusedSPCommContext | None = None,
++        prev_gate_mlp: torch.Tensor | None = None,
++        prev_mlp_out_sp: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
++        defer_final_gate: bool = False,
++        num_requests: int = 1,
++        sp_seq_lens: list[int] | None = None,
++        video_layout: VideoTokenLayout | None = None,
++        vsa_prefix_segments: tuple[int, ...] = (),
++        reference_kv_state: MiniMaxH3ReferenceKVTier2State | None = None,
++        reference_kv_compact: bool = False,
++        vdn_window: VDNLayout | None = None,
++        torch_npu_mod: Any = None,
++        batch_item_rows: int | None = None,
++        batch_rope_tables: Sequence[torch.Tensor] | None = None,
++        batch_rope_packed: torch.Tensor | None = None,
++        batch_kv_seqlens: Sequence[int] | None = None,
++        batch_laser_totals: Sequence[int] | None = None,
++        batch_cu_seqlens: Sequence[torch.Tensor] | None = None,
++    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
++        """Megatron-SP + Ascend MC2 block forward over ``[M_sp, H]`` token shards.
++
++        All indexed modulation kernels operate on ``M_sp = T // tp_world`` tokens
++        while attention and MLP projections run bit-exact via fused MC2 collectives
++        and ``FRACTAL_NZ`` weights. When ``prev_gate_mlp`` and ``prev_mlp_out_sp``
++        are supplied (cross-block boundary fusion), the previous block's final MLP
++        residual gate is fused into this block's ``norm1`` via
++        ``indexed_gate_rms_norm_scale_shift``; when ``defer_final_gate=True``,
++        returns ``(x_sp, gate_mlp, mlp_out_sp)`` for the next block to fuse.
++        """
++        if (prev_gate_mlp is None) != (prev_mlp_out_sp is None):
++            raise ValueError("prev_gate_mlp and prev_mlp_out_sp must either both be provided or both be None")
++
++        (
++            shift_msa,
++            scale_msa,
++            gate_msa,
++            shift_mlp,
++            scale_mlp,
++            gate_mlp,
++        ) = self.adaln_proj(t_emb)
++
++        mod_out_buf = (
++            fused_comm_ctx.get_mod_out_buf(int(x_sp.shape[0]), int(x_sp.shape[1]), x_sp.dtype, x_sp.device)
++            if (
++                fused_comm_ctx is not None
++                and x_sp.ndim == 2
++                and x_sp.device.type == "npu"
++            )
++            else None
++        )
++        if prev_gate_mlp is not None and prev_mlp_out_sp is not None:
++            x_sp, h_sp = _gate_rms_norm_scale_shift_maybe_add2(
++                x_sp,
++                prev_gate_mlp,
++                prev_mlp_out_sp,
++                self.norm1.weight,
++                shift_msa,
++                scale_msa,
++                idx_sp,
++                self.norm1.variance_epsilon,
++                modulated_out_buf=mod_out_buf,
++                residual_out_buf=x_sp,
++            )
++            prev_mlp_out_sp = None
++        else:
++            h_sp = rms_norm_indexed_scale_shift(
++                x_sp,
++                self.norm1.weight,
++                shift_msa,
++                scale_msa,
++                idx_sp,
++                self.norm1.variance_epsilon,
++                out=mod_out_buf,
++            )
++        attn_out_sp = self.attn.forward_sp(
++            h_sp,
++            hcom=hcom,
++            tp_world=tp_world,
++            tp_group=tp_group,
++            out_rs_buf=out_rs_buf,
++            lcoc_runner=lcoc_runner,
++            lcoc_out_arena=lcoc_out_arena,
++            fused_comm_ctx=fused_comm_ctx,
++            rope_table=rope_table,
++            cu_seqlens=cu_seqlens,
++            max_seqlen=max_seqlen,
++            packed_total=packed_total,
++            num_requests=num_requests,
++            sp_seq_lens=sp_seq_lens,
++            video_layout=video_layout,
++            vsa_prefix_segments=vsa_prefix_segments,
++            reference_kv_state=reference_kv_state,
++            reference_kv_layer_index=self.layer_index,
++            reference_kv_compact=reference_kv_compact,
++            vdn_window=vdn_window,
++            torch_npu_mod=torch_npu_mod,
++            batch_item_rows=batch_item_rows,
++            batch_rope_tables=batch_rope_tables,
++            batch_rope_packed=batch_rope_packed,
++            batch_kv_seqlens=batch_kv_seqlens,
++            batch_laser_totals=batch_laser_totals,
++            batch_cu_seqlens=batch_cu_seqlens,
++        )
++        x_sp, mlp_in_sp = _gate_rms_norm_scale_shift_maybe_add2(
++            x_sp,
++            gate_msa,
++            attn_out_sp,
++            self.norm2.weight,
++            shift_mlp,
++            scale_mlp,
++            idx_sp,
++            self.norm2.variance_epsilon,
++            modulated_out_buf=mod_out_buf,
++            residual_out_buf=x_sp,
++        )
++        attn_out_sp = None
++        mlp_out_sp = self.mlp.forward_sp(
++            mlp_in_sp,
++            hcom=hcom,
++            tp_group=tp_group,
++            tp_world=tp_world,
++            fc1_ag_buf=fc1_ag_buf,
++            lcoc_runner=lcoc_runner,
++            lcoc_out_arena=lcoc_out_arena,
++            fused_comm_ctx=fused_comm_ctx,
++            torch_npu_mod=torch_npu_mod,
++            batch_item_rows=batch_item_rows,
++        )
++        if defer_final_gate:
++            return x_sp, gate_mlp, mlp_out_sp
++        return _indexed_gate_maybe_add2(x_sp, gate_mlp, mlp_out_sp, idx_sp)

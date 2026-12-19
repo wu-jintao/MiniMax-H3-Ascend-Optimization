@@ -1,0 +1,82 @@
+[
+  {
+    "id": "zh4k-001",
+    "seed": 20269031,
+    "prompt": "傍晚的江城老街刚停暴雨，从石阶上方斜向下取景。近处屋檐还滴着水，潮湿青石缝里夹着落叶，一辆旧单车靠在带水珠的砖墙边。半坡有一间开着暖灯的面铺，竹蒸笼冒汽，穿透明雨衣的人收起红伞。远端高架和江面被冷蓝色雾气隔开。水洼同时倒映橙窗和云隙，保留漆皮剥落、伞骨、砖缝与电线交错的细节。",
+    "settings": {
+      "size": "4096x4096",
+      "num_inference_steps": 6,
+      "guidance_scale": 1,
+      "n": 1,
+      "seed": 20269031,
+      "generator_device": "cpu",
+      "response_format": "b64_json",
+      "output_format": "png"
+    },
+    "latent_sha256": "232fdc2423284a57241a13bd762e56aa9a43984f9d61ddef56325082a503516e",
+    "before": {
+      "rgb": "f0556df07d4a1c96b2bfc23c7c84d5ea35c6bc87b92688d541315d0eb28394b7",
+      "png": "b0f26996b682035cd68f3ecb9efbf7b2424d2aa3e01d4a326386d3eca617cb58",
+      "view": "dc10a516fa61f50af62c23d40db29e42fb0bb7d063b7bbe421710461fbc8d6ce",
+      "crop": "00a5a602e0b03c647227130ac425e8e2e649c5135e873c031403fa10bb366e52",
+      "cosine": 0.48368656635284424,
+      "token_count_with_specials": 140
+    },
+    "after": {
+      "rgb": "f0556df07d4a1c96b2bfc23c7c84d5ea35c6bc87b92688d541315d0eb28394b7",
+      "png": "b0f26996b682035cd68f3ecb9efbf7b2424d2aa3e01d4a326386d3eca617cb58",
+      "view": "dc10a516fa61f50af62c23d40db29e42fb0bb7d063b7bbe421710461fbc8d6ce",
+      "crop": "00a5a602e0b03c647227130ac425e8e2e649c5135e873c031403fa10bb366e52",
+      "cosine": 0.48368656635284424,
+      "token_count_with_specials": 140
+    },
+    "pixel_metrics": {
+      "mae": 0.0,
+      "maxabs": 0,
+      "different_pixels_pct": 0.0,
+      "rgb_exact": true
+    },
+    "view": "images/zh4k-001-view.png",
+    "crop": "images/zh4k-001-crop.png"
+  },
+  {
+    "id": "zh4k-002",
+    "seed": 20276950,
+    "prompt": "仿水下纪录片的广角画面，潜水员从画面右下侧用两束灯照亮陡峭的珊瑚礁。近处玫红海扇的网状骨骼、蓝紫色软珊瑚与白色沙粒清楚可辨，几条银鱼从断崖裂缝成群转向。中部一只海龟掠过橙色海绵，远处的礁壁随深度变成墨蓝。表现灯柱里的浮游颗粒、水面折射形成的光纹，以及不同深度的颜色衰减。",
+    "settings": {
+      "size": "4096x4096",
+      "num_inference_steps": 6,
+      "guidance_scale": 1,
+      "n": 1,
+      "seed": 20276950,
+      "generator_device": "cpu",
+      "response_format": "b64_json",
+      "output_format": "png"
+    },
+    "latent_sha256": "2da8d2ff545ac28f5e3f1639ec1e55b37e5e6af39d56383a669e8b8ddbceb441",
+    "before": {
+      "rgb": "1f8e673d9219508e87e832b1b1fffb5834045dbb9db40e26dcbd366e616f466b",
+      "png": "e177393f2c4bb6f87571f26683e883c503fc867ce6d4eeed45c36e179cfd35a1",
+      "view": "7675001da96d21fac6155bbddc51fc55e212b08aa17d4236d44a0e134cb6b15f",
+      "crop": "a43d89e7c830af93d8bec8f814efde73607713ee7cc21aacdfe0757fab4a1231",
+      "cosine": 0.44259199500083923,
+      "token_count_with_specials": 137
+    },
+    "after": {
+      "rgb": "1f8e673d9219508e87e832b1b1fffb5834045dbb9db40e26dcbd366e616f466b",
+      "png": "e177393f2c4bb6f87571f26683e883c503fc867ce6d4eeed45c36e179cfd35a1",
+      "view": "7675001da96d21fac6155bbddc51fc55e212b08aa17d4236d44a0e134cb6b15f",
+      "crop": "a43d89e7c830af93d8bec8f814efde73607713ee7cc21aacdfe0757fab4a1231",
+      "cosine": 0.44259199500083923,
+      "token_count_with_specials": 137
+    },
+    "pixel_metrics": {
+      "mae": 0.0,
+      "maxabs": 0,
+      "different_pixels_pct": 0.0,
+      "rgb_exact": true
+    },
+    "view": "images/zh4k-002-view.png",
+    "crop": "images/zh4k-002-crop.png"
+  }
+]

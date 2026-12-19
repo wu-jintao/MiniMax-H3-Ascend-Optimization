@@ -1,0 +1,243 @@
+---
+import { base, translate } from "../lib";
+const t = translate(Astro.props.zh);
+const options = [
+  ["layout", t("Tile footprint", "定位图块")],
+  ["seams", t("Seams", "接缝放大")],
+  ["ranks", t("Rank assignment", "双芯分工")],
+];
+const descriptions = [
+  t(
+    "Each 256 px tile starts 192 px after its neighbor. Select a tile or drag the slider to find its origin.",
+    "每块宽 256 像素，相邻起点相距 192 像素。点选图块或拖动滑块，查看它的起点。",
+  ),
+  t(
+    "The tinted strips overlap by 64 px. In the corner, the decoder blends vertically first, then uses the original left edge.",
+    "高亮部分为 64 像素重叠区。接缝交叉处先做纵向混合，再用左邻图块保留的原始边条做横向混合。",
+  ),
+  t(
+    "Rank 0 decodes 221 tiles. Rank 1 decodes 220 and pads one slot for the gather. Assembly restores spatial order and drops the padding.",
+    "秩 0 解码 221 块，秩 1 解码 220 块。为了等长收集，秩 1 补一个位置。拼接时还原空间次序，去掉填充。",
+  ),
+];
+---
+
+<figure class="frames">
+  <div class="frameset" data-mode="layout">
+    <svg
+      id="tiles"
+      viewBox="0 0 4096 4096"
+      role="img"
+      aria-label={t("Interactive 21 by 21 tile diagram", "21 行 21 列的交互式分块示意图")}
+    >
+      <defs>
+        <pattern id="patches" width="192" height="192" patternUnits="userSpaceOnUse">
+          <path d="M0 0H192V192" fill="none" stroke="white" stroke-width="9" opacity=".76" />
+        </pattern>
+        <pattern id="owners" width="384" height="384" patternUnits="userSpaceOnUse">
+          <rect width="384" height="384" fill="#228879" />
+          <path d="M192 0h192v192H192Z M0 192h192v192H0Z" fill="#244260" />
+        </pattern>
+        <pattern id="overlap" width="192" height="192" patternUnits="userSpaceOnUse">
+          <path d="M0 0h64v192H0Z M64 0h128v64H64Z" fill="#9afee8" opacity=".28" />
+          <rect width="64" height="64" fill="#ff9164" opacity=".64" />
+          <path
+            d="M0 0H192V192H0Z M64 0V192M0 64H192"
+            fill="none"
+            stroke="white"
+            stroke-width="1.7"
+            opacity=".88"
+          />
+        </pattern>
+      </defs>
+      <image href={base + "art/tide.webp"} width="4096" height="4096" preserveAspectRatio="none" />
+      <g class="tile-base">
+        <rect width="3840" height="3840" fill="url(#patches)" />
+        <path d="M3840 0V4096M0 3840H4096" stroke="white" opacity=".7" stroke-width="5" />
+        {Array.from({ length: 19 }, (_, n) => (
+          <path
+            d={"M3840 " + (n + 1) * 192 + "h256M" + (n + 1) * 192 + " 3840v256"}
+            stroke="white"
+            opacity=".7"
+            stroke-width="4"
+          />
+        ))}
+      </g>
+      <g class="tile-ranks" transform="scale(1.01587301587)">
+        <rect width="4032" height="4032" fill="url(#owners)" />
+        <rect width="4032" height="4032" fill="url(#patches)" />
+      </g>
+      <g class="tile-seams">
+        <rect x="192" y="192" width="3840" height="3840" fill="url(#overlap)" />
+        {Array.from({ length: 20 }, (_, n) => (
+          <path
+            d={
+              "M0 " +
+              (n + 1) * 192 +
+              "h192v64H0Z M4032 " +
+              (n + 1) * 192 +
+              "h64v64h-64Z M" +
+              (n + 1) * 192 +
+              " 0h64v192h-64Z M" +
+              (n + 1) * 192 +
+              " 4032h64v64h-64Z"
+            }
+            fill="#9afee8"
+            opacity=".28"
+          />
+        ))}
+      </g>
+      <rect
+        id="target"
+        x="1920"
+        y="1920"
+        width="256"
+        height="256"
+        fill="#ffbd79"
+        fill-opacity=".32"
+        stroke="#fff"
+        stroke-width="4"
+        vector-effect="non-scaling-stroke"
+      />
+    </svg>
+    <span class="diagram-label mono">{t("Diagram", "示意图")} · 21 × 21</span>
+  </div>
+  <div class="modes" role="group" aria-label={t("Tile study", "图块演示")}>
+    {options.map(([key, label], i) => (
+      <button type="button" data-mode-key={key} aria-pressed={i === 0 ? "true" : "false"}>
+        {label}
+      </button>
+    ))}
+  </div>
+  <div class="coordinate mono">
+    <label for="pick">
+      {t("Tile", "序号")} <span id="tile-id">220</span> / 440
+    </label>
+    <output for="pick" id="tile-info">
+      x 1920 · y 1920 · rank 0
+    </output>
+  </div>
+  <input
+    id="pick"
+    type="range"
+    min="0"
+    max="440"
+    value="220"
+    step="1"
+    aria-label={t("Select tile by zero-based index", "从 0 开始选择图块序号")}
+  />
+  <figcaption>
+    {descriptions.map((d, i) => (
+      <p data-explain hidden={i !== 0}>
+        {d}
+      </p>
+    ))}
+  </figcaption>
+</figure>
+<style>
+  .frameset svg {
+    display: block;
+    width: 100%;
+    cursor: crosshair;
+  }
+  .diagram-label {
+    position: absolute;
+    bottom: 14px;
+    left: 14px;
+    padding: 5px 10px;
+    border-radius: 4px;
+    color: white;
+    background: #081f2dd9;
+    pointer-events: none;
+  }
+  .tile-seams,
+  .tile-ranks,
+  [data-mode="seams"] .tile-base,
+  [data-mode="ranks"] .tile-base {
+    display: none;
+  }
+  [data-mode="seams"] .tile-seams,
+  [data-mode="ranks"] .tile-ranks {
+    display: inline;
+  }
+  [data-mode="ranks"] #target {
+    fill: #ff9164;
+    fill-opacity: 1;
+  }
+  .coordinate {
+    display: flex;
+    justify-content: space-between;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-top: 16px;
+    letter-spacing: 0;
+  }
+  output {
+    color: var(--accent);
+  }
+  figcaption p {
+    font-size: 14px;
+    margin: 0;
+    line-height: 1.55;
+  }
+  input {
+    width: 100%;
+    margin: 4px 0 8px;
+    accent-color: var(--accent);
+    cursor: pointer;
+    height: 26px;
+  }
+  input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+</style>
+<script>
+  const frame = document.querySelector<HTMLElement>(".frameset")!;
+  const canvas = document.querySelector<SVGSVGElement>("#tiles")!;
+  const target = document.getElementById("target")!;
+  const slider = document.querySelector<HTMLInputElement>("#pick")!;
+  const keys = document.querySelectorAll<HTMLButtonElement>("[data-mode-key]");
+  const clamp = (v: number, max: number) => Math.max(0, Math.min(max, v));
+  const redraw = () => {
+    const id = slider.valueAsNumber;
+    const col = id % 21,
+      row = Math.floor(id / 21);
+    const x = col * 192,
+      y = row * 192;
+    const mode = frame.dataset.mode;
+    const step = mode === "ranks" ? 4096 / 21 : 192;
+    const size = mode === "ranks" ? step : 256;
+    canvas.setAttribute(
+      "viewBox",
+      mode === "seams" ? [clamp(x - 192, 3456), clamp(y - 192, 3456), 640, 640].join(" ") : "0 0 4096 4096",
+    );
+    target.setAttribute("x", String(col * step));
+    target.setAttribute("y", String(row * step));
+    target.setAttribute("width", String(size));
+    target.setAttribute("height", String(size));
+    document.getElementById("tile-id")!.textContent = String(id);
+    const info = "x " + x + " · y " + y + " · rank " + (id % 2);
+    document.getElementById("tile-info")!.textContent = info;
+    slider.setAttribute("aria-valuetext", id + " / 440 · " + info);
+  };
+  slider.addEventListener("input", redraw);
+  canvas.addEventListener("click", (event) => {
+    const box = canvas.getBoundingClientRect(),
+      view = canvas.viewBox.baseVal;
+    const cell = frame.dataset.mode === "ranks" ? 4096 / 21 : 192;
+    const x = view.x + ((event.clientX - box.left) * view.width) / box.width;
+    const y = view.y + ((event.clientY - box.top) * view.height) / box.height;
+    slider.valueAsNumber = clamp(Math.floor(y / cell), 20) * 21 + clamp(Math.floor(x / cell), 20);
+    redraw();
+  });
+  keys.forEach((key, index) =>
+    key.addEventListener("click", () => {
+      frame.dataset.mode = key.dataset.modeKey;
+      keys.forEach((btn) => btn.setAttribute("aria-pressed", String(btn === key)));
+      document.querySelectorAll<HTMLElement>("[data-explain]").forEach((d, n) => (d.hidden = n !== index));
+      redraw();
+    }),
+  );
+  redraw();
+</script>

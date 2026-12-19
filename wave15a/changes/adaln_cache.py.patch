@@ -1,0 +1,189 @@
+diff --git a/vllm_omni/diffusion/models/minimax_h3/adaln_cache.py b/vllm_omni/diffusion/models/minimax_h3/adaln_cache.py
+index 572381788f9748b832520f7959c934604e19ffb5..4feeaf465d76faef0fc6d8405c37b31dc5c14ea6 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/adaln_cache.py
++++ b/vllm_omni/diffusion/models/minimax_h3/adaln_cache.py
+@@ -45,8 +45,128 @@ MODES = {
+ PAYLOAD_NAMES = frozenset({"plan_timesteps", "plan_lengths", "time_embeddings", "block_params", "final_params"})
+ 
+ 
++def as_fp32_scalar(value: float) -> float:
++    """Round a Python float through IEEE-754 float32 matching tensor storage."""
++    return float(torch.tensor(float(value), dtype=torch.float32).item())
++
++
++def resolve_pdd_image_timesteps(
++    pdd_sigmas: Sequence[float] | None = None,
++    *,
++    timesteps: Sequence[float] | None = None,
++    include_edit_anchor: bool = True,
++    edit_anchor: float = 0.999,
++) -> tuple[tuple[float, ...], tuple[float, ...] | None, float | None]:
++    """Convert PDD sigmas or explicit timesteps into exact runtime FP32 timesteps.
++
++    Mirrors ``minimax_h3_image_run_sigmas`` and ``MiniMaxH3DenoiseBranch.fill_timesteps``
++    so precomputed AdaLN rows are bit-exact with live runtime execution.
++    """
++    if timesteps is not None:
++        step_ts = tuple(as_fp32_scalar(t) for t in timesteps)
++    elif pdd_sigmas is not None:
++        raw = [float(s) for s in pdd_sigmas]
++        if not raw:
++            raise ValueError("pdd_sigmas must be non-empty")
++        step_sigmas = raw[:-1] if len(raw) >= 2 and raw[-1] == 0.0 else raw
++        t_f32 = torch.tensor([1.0 - sigma for sigma in step_sigmas], dtype=torch.float32)
++        run_sigmas = (1.0 - t_f32).tolist()
++        step_ts = tuple(as_fp32_scalar(1.0 - float(sigma)) for sigma in run_sigmas)
++    else:
++        raise ValueError("Either pdd_sigmas or timesteps must be supplied")
++
++    anchor_f32 = as_fp32_scalar(edit_anchor) if include_edit_anchor else None
++    all_values = list(step_ts)
++    if anchor_f32 is not None:
++        all_values.append(anchor_f32)
++    unique_sorted = tuple(float(v) for v in torch.tensor(all_values, dtype=torch.float32).unique(sorted=True).tolist())
++    return unique_sorted, step_ts, anchor_f32
++
++
++class StaticPddAdalnTable:
++    """Compact host-keyed index for precomputed PDD static AdaLN outputs.
++
++    The per-layer BF16 output tables live directly on each ``MiniMaxH3AdalnProj``
++    (shape ``[N_t, out_features]``); this object owns the timestep-to-index maps,
++    tiny precomputed ``t_embs`` (``[N_t, time_embed_dim]`` FP32), and cached
++    multi-timestep device index tensors so runtime lookup does zero device syncs
++    and zero TP votes.
++    """
++
++    def __init__(
++        self,
++        *,
++        timesteps: Sequence[float],
++        t_embs: torch.Tensor,
++        step_timesteps: Sequence[float] | None = None,
++        edit_anchor: float | None = None,
++        weights_freed: bool = False,
++    ) -> None:
++        ts = tuple(as_fp32_scalar(v) for v in timesteps)
++        if not ts or len(ts) != int(t_embs.shape[0]):
++            raise ValueError(
++                f"StaticPddAdalnTable timesteps length ({len(ts)}) must match t_embs rows ({int(t_embs.shape[0])})"
++            )
++        self.timesteps: tuple[float, ...] = ts
++        self.step_timesteps: tuple[float, ...] | None = (
++            tuple(as_fp32_scalar(v) for v in step_timesteps) if step_timesteps is not None else None
++        )
++        self.edit_anchor: float | None = as_fp32_scalar(edit_anchor) if edit_anchor is not None else None
++        self.t_embs: torch.Tensor = t_embs
++        self.weights_freed: bool = bool(weights_freed)
++        self._exact_map: dict[float, int] = {t: idx for idx, t in enumerate(ts)}
++        rounded_counts: dict[float, int] = {}
++        for t in ts:
++            rk = round(t, 6)
++            rounded_counts[rk] = rounded_counts.get(rk, 0) + 1
++        self._rounded_map: dict[float, int] = {
++            round(t, 6): idx for idx, t in enumerate(ts) if rounded_counts[round(t, 6)] == 1
++        }
++        self._pair_indices_cache: dict[tuple[int, ...], torch.Tensor] = {}
++
++    def resolve_scalar_index(self, value: float) -> int | None:
++        f32 = as_fp32_scalar(value)
++        idx = self._exact_map.get(f32)
++        if idx is not None:
++            return idx
++        idx = self._rounded_map.get(round(f32, 6))
++        if idx is not None and abs(f32 - self.timesteps[idx]) <= 1e-6:
++            return idx
++        return None
++
++    def resolve_indices(self, values: Sequence[float]) -> int | torch.Tensor | None:
++        if not values:
++            return None
++        indices: list[int] = []
++        for val in values:
++            idx = self.resolve_scalar_index(val)
++            if idx is None:
++                return None
++            indices.append(idx)
++        if len(indices) == 1:
++            return indices[0]
++        key = tuple(indices)
++        cached = self._pair_indices_cache.get(key)
++        target_device = self.t_embs.device
++        if cached is None or cached.device != target_device:
++            cached = torch.tensor(key, dtype=torch.long, device=target_device)
++            self._pair_indices_cache[key] = cached
++        return cached
++
++    def lookup_t_emb(self, active_index: int | torch.Tensor) -> torch.Tensor:
++        if isinstance(active_index, int):
++            return self.t_embs[active_index : active_index + 1]
++        return self.t_embs.index_select(0, active_index)
++
++    def apply_fn(self, fn: Any) -> None:
++        self.t_embs = fn(self.t_embs)
++        target_device = self.t_embs.device
++        for key in list(self._pair_indices_cache):
++            self._pair_indices_cache[key] = torch.tensor(key, dtype=torch.long, device=target_device)
++
++
+ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
+-    """Exact projection caching with optional H3 schedule-bound sidecar results."""
++    """Exact projection caching with optional H3 schedule-bound sidecar and static PDD table."""
+ 
+     def __init__(self, *, max_bytes: int = 256 * 1024**2, offload_weights: bool = False) -> None:
+         super().__init__(max_bytes=max_bytes)
+@@ -54,12 +174,31 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
+         self.sidecar: MiniMaxH3AdalnCache | None = None
+         self._sidecar_signatures: dict[str, Any] = {}
+         self._sidecar_plan: int | None = None
++        self.static_table: StaticPddAdalnTable | None = None
++        self._static_active_index: int | torch.Tensor | None = None
++        self.static_hits: int = 0
+ 
+-    def clear(self) -> None:
++    def clear(self, *, clear_static: bool = True) -> None:
+         super().clear()
+         self.sidecar = None
+         self._sidecar_signatures.clear()
+         self._sidecar_plan = None
++        self._static_active_index = None
++        if clear_static:
++            self.static_table = None
++
++    def set_static_table(self, table: StaticPddAdalnTable | None) -> None:
++        self.static_table = table
++        self._static_active_index = None
++
++    def activate_static_index(self, active_index: int | torch.Tensor | None) -> None:
++        self._static_active_index = active_index
++        if active_index is not None:
++            self._key = None
++            self._input = None
++            self._active_host_fast_entries = None
++            self._pending_host_state = None
++            self._pending_host_layers.clear()
+ 
+     def seed(self, sidecar: MiniMaxH3AdalnCache, modules: Mapping[str, nn.Module]) -> None:
+         # A rejected seed must not retain the sidecar's device payload.
+@@ -68,12 +207,19 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
+         self._sidecar_signatures = signatures
+ 
+     @torch.compiler.disable
+-    def prepare(self, embedding: torch.Tensor) -> None:
++    def prepare(
++        self,
++        embedding: torch.Tensor,
++        *,
++        host_key: Any = None,
++        expected_layers: int | None = None,
++    ) -> None:
+         # Hashing and cache bookkeeping stay outside compiled tensor compute.
+         # Regional compilation already calls this from the model's outer loop;
+         # this boundary also preserves reuse under full-model compilation.
++        self._static_active_index = None
+         self._sidecar_plan = None
+-        super().prepare(embedding)
++        super().prepare(embedding, host_key=host_key, expected_layers=expected_layers)
+         if self._key is None or self.sidecar is None:
+             return
+         if math_identity(embedding.device) != self.sidecar.manifest["math"]:

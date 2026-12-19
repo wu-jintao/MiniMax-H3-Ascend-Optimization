@@ -1,0 +1,990 @@
+diff --git a/vllm_omni/diffusion/attention/backends/flash_attn.py b/vllm_omni/diffusion/attention/backends/flash_attn.py
+index 87cb631218e64aa6f0e718aa022c9ddac9099352..847580e36284f6e297f2c367d0fba725784356b8 100644
+--- a/vllm_omni/diffusion/attention/backends/flash_attn.py
++++ b/vllm_omni/diffusion/attention/backends/flash_attn.py
+@@ -2,8 +2,9 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+ 
+ import os
++import threading
+ from collections.abc import Callable
+-from dataclasses import replace
++from dataclasses import dataclass, replace
+ from functools import cache, partial
+ from typing import NamedTuple
+ 
+@@ -34,6 +35,573 @@ from vllm_omni.platforms import current_omni_platform
+ logger = init_logger(__name__)
+ 
+ 
++_LASER_SEQLEN_BASE = 256
++_LASER_DIM_BASE = 128
++_LASER_MIN_SEQLEN = 2048
++_LASER_MAX_DIM = 128
++_LASER_MAX_TOKEN = 2**31 - 1
++
++
++@cache
++def _mindiesd_is_a5_device() -> bool:
++    """Cache MindIE-SD A5 platform check to avoid per-layer lookup overhead."""
++    try:
++        from mindiesd.utils.get_platform import is_a5_device
++
++        return bool(is_a5_device())
++    except Exception:
++        return False
++
++
++@dataclass
++class _LaserBNSDWorkspace:
++    """Bounded 1-entry reusable BNSD scratch workspace for Ascend Laser Attention.
++
++    Eliminates per-layer allocation/free cycles of ``q_bnsd``, ``k_bnsd``, and
++    ``v_fp16_bnsd`` (3 x ~118 MB per block = ~900 allocations per image), plus
++    an optional opt-in contiguous BSND output buffer (``H3_NPU_LASER_REUSE_OUT_BSND=1``).
++    """
++
++    key: tuple[object, ...]
++    q_bnsd: torch.Tensor
++    k_bnsd: torch.Tensor
++    v_bnsd: torch.Tensor
++    q_zeroed_seq: int
++    k_zeroed_seq: int
++    zeroed_dim: int
++    out_bsnd: torch.Tensor | None = None
++
++
++_LASER_BNSD_WORKSPACE_LOCK = threading.RLock()
++_LASER_BNSD_WORKSPACE: _LaserBNSDWorkspace | None = None
++
++
++def _clear_laser_bnsd_workspace() -> None:
++    """Release the bounded 1-entry NPU Laser BNSD scratch workspace."""
++    global _LASER_BNSD_WORKSPACE
++    with _LASER_BNSD_WORKSPACE_LOCK:
++        _LASER_BNSD_WORKSPACE = None
++
++
++def _current_npu_stream_id(device: torch.device) -> int:
++    if device.type == "npu":
++        npu_mod = getattr(torch, "npu", None)
++        if npu_mod is not None:
++            try:
++                stream = npu_mod.current_stream(device)
++                return int(getattr(stream, "npu_stream", id(stream)))
++            except Exception:
++                return 0
++    return 0
++
++
++def _laser_workspace_cache_enabled(
++    query: torch.Tensor,
++    key: torch.Tensor,
++    value: torch.Tensor,
++) -> bool:
++    """Return True iff reusable BNSD scratch buffers are enabled and autograd/compile-safe."""
++    if os.environ.get("H3_NPU_LASER_WORKSPACE_CACHE", "1") == "0":
++        return False
++    is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
++    if is_compiling is not None and is_compiling():
++        return False
++    if torch.is_grad_enabled() and (query.requires_grad or key.requires_grad or value.requires_grad):
++        return False
++    return True
++
++
++def _get_or_alloc_laser_bnsd_workspace(
++    *,
++    device: torch.device,
++    batch: int,
++    num_heads: int,
++    q_seq_pad: int,
++    kv_seq_pad: int,
++    dim_pad: int,
++    q_dtype: torch.dtype,
++    k_dtype: torch.dtype,
++    v_dtype: torch.dtype,
++    need_out_bsnd: bool = False,
++    q_seqlen: int = 0,
++    head_dim: int = 0,
++    out_dtype: torch.dtype | None = None,
++) -> _LaserBNSDWorkspace:
++    """Return the bounded 1-entry reusable BNSD workspace for ``(device, stream, shapes, dtypes)``."""
++    global _LASER_BNSD_WORKSPACE
++    stream_id = _current_npu_stream_id(device)
++    out_spec = (q_seqlen, head_dim, out_dtype) if need_out_bsnd else None
++    ws_key = (
++        device,
++        stream_id,
++        batch,
++        num_heads,
++        q_seq_pad,
++        kv_seq_pad,
++        dim_pad,
++        q_dtype,
++        k_dtype,
++        v_dtype,
++        out_spec,
++    )
++    with _LASER_BNSD_WORKSPACE_LOCK:
++        ws = _LASER_BNSD_WORKSPACE
++        if ws is not None and ws.key == ws_key:
++            return ws
++        # Drop old buffers before allocating replacements so peak memory stays bounded to 1 workspace.
++        _LASER_BNSD_WORKSPACE = None
++        # Allocate outside inference_mode so buffers can be updated safely from both
++        # inference_mode and no_grad/eager callers.
++        with torch.inference_mode(False), torch.no_grad():
++            q_bnsd = torch.empty((batch, num_heads, q_seq_pad, dim_pad), dtype=q_dtype, device=device)
++            k_bnsd = torch.empty((batch, num_heads, kv_seq_pad, dim_pad), dtype=k_dtype, device=device)
++            v_bnsd = torch.empty((batch, num_heads, kv_seq_pad, dim_pad), dtype=v_dtype, device=device)
++            out_bsnd = (
++                torch.empty((batch, q_seqlen, num_heads, head_dim), dtype=out_dtype or q_dtype, device=device)
++                if need_out_bsnd
++                else None
++            )
++        ws = _LaserBNSDWorkspace(
++            key=ws_key,
++            q_bnsd=q_bnsd,
++            k_bnsd=k_bnsd,
++            v_bnsd=v_bnsd,
++            q_zeroed_seq=q_seq_pad,
++            k_zeroed_seq=kv_seq_pad,
++            zeroed_dim=dim_pad,
++            out_bsnd=out_bsnd,
++        )
++        _LASER_BNSD_WORKSPACE = ws
++        return ws
++
++
++def _fill_laser_bnsd_buffer(
++    buf: torch.Tensor,
++    x_bsnd: torch.Tensor,
++    seq_len: int,
++    seq_pad: int,
++    head_dim: int,
++    dim_pad: int,
++    *,
++    prev_zeroed_seq: int,
++    prev_zeroed_dim: int,
++) -> tuple[int, int]:
++    """Copy BSND ``x_bsnd`` into pre-allocated contiguous BNSD ``buf`` with zero malloc.
++
++    Fuses BSND->BNSD transpose and dtype cast (for V BF16->FP16) directly into
++    ``buf``. When already 256/128-aligned (e.g. S=16640, D=128), skips all
++    slicing and tail zeroing completely.
++    """
++    x_bnsd = x_bsnd.transpose(1, 2)
++    if seq_len == seq_pad and head_dim == dim_pad:
++        buf.copy_(x_bnsd)
++        return seq_len, head_dim
++    buf[:, :, :seq_len, :head_dim].copy_(x_bnsd)
++    if seq_pad > seq_len and seq_len < prev_zeroed_seq:
++        buf[:, :, seq_len:prev_zeroed_seq, :].zero_()
++    if dim_pad > head_dim and head_dim < prev_zeroed_dim:
++        buf[:, :, :seq_len, head_dim:prev_zeroed_dim].zero_()
++    return seq_len, head_dim
++
++
++def _prepare_laser_bnsd_tensor(
++    x_bsnd: torch.Tensor,
++    seq_len: int,
++    seq_pad: int,
++    head_dim: int,
++    dim_pad: int,
++    target_dtype: torch.dtype,
++) -> torch.Tensor:
++    """Convert BSND ``[B, S, N, D]`` to contiguous 256/128-aligned BNSD.
++
++    Skips padding entirely when already aligned, and fuses transpose +
++    dtype cast (for V BF16->FP16) + padded destination placement into a single
++    copy plus tiny tail zero-fill instead of separate cast + zeros + cat copies.
++    """
++    x_bnsd = x_bsnd.transpose(1, 2)
++    if seq_len == seq_pad and head_dim == dim_pad:
++        if x_bnsd.dtype != target_dtype:
++            return x_bnsd.to(dtype=target_dtype, memory_format=torch.contiguous_format)
++        return x_bnsd.contiguous()
++    batch_size, num_heads = x_bnsd.shape[0], x_bnsd.shape[1]
++    buf = torch.empty((batch_size, num_heads, seq_pad, dim_pad), dtype=target_dtype, device=x_bsnd.device)
++    buf[:, :, :seq_len, :head_dim].copy_(x_bnsd)
++    if seq_pad > seq_len:
++        buf[:, :, seq_len:, :].zero_()
++    if dim_pad > head_dim:
++        buf[:, :, :seq_len, head_dim:].zero_()
++    return buf
++
++
++def get_h3_laser_bnsd_buffers(
++    device: torch.device,
++    num_heads: int,
++    s_pad: int,
++    *,
++    s_q: int | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, _LaserBNSDWorkspace | None]:
++    """Return contiguous ``[1, num_heads, s_pad, 128]`` ``(q_bnsd, k_bnsd, v_bnsd, ws)`` buffers.
++
++    Shares the bounded 1-entry reusable workspace with :func:`run_fused_qkv_laser_npu`
++    when ``H3_NPU_LASER_WORKSPACE_CACHE`` is enabled so fused QKV+RoPE+BNSD and
++    Fast FA incur zero redundant BNSD/BSND allocations.
++    """
++    s_q_val = int(s_pad) if s_q is None else int(s_q)
++    use_workspace = os.environ.get("H3_NPU_LASER_WORKSPACE_CACHE", "1") != "0"
++    reuse_out_bsnd = use_workspace and os.environ.get("H3_NPU_LASER_REUSE_OUT_BSND") == "1"
++    if use_workspace:
++        ws = _get_or_alloc_laser_bnsd_workspace(
++            device=device,
++            batch=1,
++            num_heads=int(num_heads),
++            q_seq_pad=int(s_pad),
++            kv_seq_pad=int(s_pad),
++            dim_pad=_LASER_DIM_BASE,
++            q_dtype=torch.bfloat16,
++            k_dtype=torch.bfloat16,
++            v_dtype=torch.float16,
++            need_out_bsnd=reuse_out_bsnd,
++            q_seqlen=s_q_val,
++            head_dim=_LASER_DIM_BASE,
++            out_dtype=torch.bfloat16,
++        )
++        return ws.q_bnsd, ws.k_bnsd, ws.v_bnsd, ws
++    q_bnsd = torch.empty((1, int(num_heads), int(s_pad), _LASER_DIM_BASE), dtype=torch.bfloat16, device=device)
++    k_bnsd = torch.empty((1, int(num_heads), int(s_pad), _LASER_DIM_BASE), dtype=torch.bfloat16, device=device)
++    v_bnsd = torch.empty((1, int(num_heads), int(s_pad), _LASER_DIM_BASE), dtype=torch.float16, device=device)
++    return q_bnsd, k_bnsd, v_bnsd, None
++
++
++def run_h3_fast_fa_from_bnsd(
++    q_bnsd: torch.Tensor,
++    k_bnsd: torch.Tensor,
++    v_bnsd: torch.Tensor,
++    *,
++    s_q: int,
++    s_kv: int,
++    sm_scale: float,
++    out_dst: torch.Tensor | None = None,
++    ws: _LaserBNSDWorkspace | None = None,
++) -> torch.Tensor | None:
++    """Launch DAV_2201 ``h3_fast_fa`` directly from pre-populated BNSD buffers.
++
++    Reuses ``out_dst`` or the cached ``ws.out_bsnd`` buffer when available and
++    returns contiguous BF16 ``[s_q, num_heads * 128]`` ready for ``out_proj``.
++    Returns ``None`` on unavailability or launch failure.
++    """
++    if q_bnsd.ndim != 4 or int(q_bnsd.shape[0]) != 1 or int(q_bnsd.shape[3]) != _LASER_DIM_BASE:
++        return None
++    num_heads = int(q_bnsd.shape[1])
++    s_q_i = int(s_q)
++    s_kv_i = int(s_kv)
++    try:
++        from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_fa import (
++            is_h3_fast_fa_available,
++            run_h3_fast_fa_bsnd,
++        )
++    except Exception:
++        return None
++    if not is_h3_fast_fa_available(q_bnsd.device):
++        return None
++
++    target_bsnd: torch.Tensor | None = None
++    wrote_out_dst = False
++    if (
++        out_dst is not None
++        and out_dst.ndim == 2
++        and tuple(out_dst.shape) == (s_q_i, num_heads * _LASER_DIM_BASE)
++        and out_dst.device == q_bnsd.device
++        and out_dst.is_contiguous()
++        and out_dst.dtype == torch.bfloat16
++    ):
++        target_bsnd = out_dst.view(s_q_i, num_heads, _LASER_DIM_BASE)
++        wrote_out_dst = True
++    else:
++        ws_use = ws
++        if ws_use is None and os.environ.get("H3_NPU_LASER_REUSE_OUT_BSND") == "1":
++            with _LASER_BNSD_WORKSPACE_LOCK:
++                cand = _LASER_BNSD_WORKSPACE
++                if (
++                    cand is not None
++                    and cand.out_bsnd is not None
++                    and cand.out_bsnd.device == q_bnsd.device
++                    and cand.key[1] == _current_npu_stream_id(q_bnsd.device)
++                ):
++                    ws_use = cand
++        if (
++            ws_use is not None
++            and ws_use.out_bsnd is not None
++            and ws_use.out_bsnd.dtype == torch.bfloat16
++            and tuple(ws_use.out_bsnd.shape) == (1, s_q_i, num_heads, _LASER_DIM_BASE)
++            and ws_use.out_bsnd.is_contiguous()
++        ):
++            target_bsnd = ws_use.out_bsnd.view(s_q_i, num_heads, _LASER_DIM_BASE)
++        else:
++            target_bsnd = torch.empty(
++                (s_q_i, num_heads, _LASER_DIM_BASE),
++                dtype=torch.bfloat16,
++                device=q_bnsd.device,
++            )
++
++    if not run_h3_fast_fa_bsnd(
++        q_bnsd,
++        k_bnsd,
++        v_bnsd,
++        target_bsnd,
++        s_q=s_q_i,
++        s_kv=s_kv_i,
++        sm_scale=float(sm_scale),
++    ):
++        return None
++    out_2d = target_bsnd.view(s_q_i, num_heads * _LASER_DIM_BASE)
++    if out_dst is not None and not wrote_out_dst:
++        out_dst.copy_(out_2d.to(out_dst.dtype) if out_dst.dtype != out_2d.dtype else out_2d)
++        return out_dst
++    return out_2d
++
++
++def run_fused_qkv_laser_npu(
++    qkv: torch.Tensor,
++    q_weight: torch.Tensor,
++    k_weight: torch.Tensor,
++    rope_table: torch.Tensor,
++    *,
++    num_heads: int,
++    kv_seqlen: int,
++    eps: float,
++    softmax_scale: float,
++    laser_input_scale: float = 256.0,
++    laser_total: int | None = None,
++    out_dst: torch.Tensor | None = None,
++) -> torch.Tensor | None:
++    """Run fused Ascend-Triton ``QKV -> QK-Norm + Partial-96 RoPE + BNSD`` directly into Laser Attention.
++
++    Consumes contiguous BF16 ``qkv`` ``[S_in, 3*H*128]`` (where ``S_pad = laser_total``
++    defaults to ``S_in``, ``S_pad % 256 == 0``, ``S_in % 64 == 0``, and
++    ``S_pad - 256 < kv_seqlen <= S_in <= S_pad``), writes BF16 ``q_bnsd``/``k_bnsd``
++    and FP16 ``v_bnsd`` directly into the reusable ``[1, H, S_pad, 128]`` BNSD
++    workspace (zero-padding Q rows in ``[S_in, S_pad)`` and K/V rows in
++    ``[kv_seqlen, S_pad)``), invokes ``mindiesd_ops.laser_attention`` with
++    compensated ``softmax_scale * laser_input_scale**2``, and returns contiguous
++    BF16 ``[S_in, H*128]`` ready for ``out_proj``.
++
++    Returns ``None`` on any ineligible shape/platform or runtime error so the
++    caller falls back cleanly to ``_norm_rope_qkv`` + ``_run_packed_attention``.
++    """
++    if _mindiesd_is_a5_device():
++        return None
++    is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
++    if is_compiling is not None and is_compiling():
++        return None
++    if torch.is_grad_enabled() and (qkv.requires_grad or q_weight.requires_grad or k_weight.requires_grad):
++        return None
++    if qkv.ndim != 2 or qkv.dtype != torch.bfloat16 or not qkv.is_contiguous():
++        return None
++
++    s_in = int(qkv.shape[0])
++    total = int(laser_total) if laser_total is not None else s_in
++    kv_seqlen = int(kv_seqlen)
++    if num_heads <= 0 or int(qkv.shape[1]) != 3 * num_heads * _LASER_DIM_BASE:
++        return None
++    if total < _LASER_SEQLEN_BASE or total % _LASER_SEQLEN_BASE != 0:
++        return None
++    if s_in <= 0 or s_in > total or s_in % 64 != 0:
++        return None
++    if kv_seqlen < _LASER_SEQLEN_BASE or not (total - _LASER_SEQLEN_BASE < kv_seqlen <= s_in):
++        return None
++    if (
++        rope_table.ndim != 2
++        or int(rope_table.shape[0]) not in (s_in, total)
++        or int(rope_table.shape[1]) != 96
++        or rope_table.dtype not in (torch.bfloat16, torch.float32)
++    ):
++        return None
++    if out_dst is not None and (
++        out_dst.ndim != 2
++        or tuple(out_dst.shape) != (s_in, num_heads * _LASER_DIM_BASE)
++        or out_dst.device != qkv.device
++        or not out_dst.is_contiguous()
++    ):
++        return None
++
++    try:
++        from mindiesd.layers import _custom_ops as mindiesd_ops
++        from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qkv_norm_rope_to_laser_bnsd
++    except Exception as exc:
++        logger.warning_once(
++            "Fused QKV->Laser NPU dependencies unavailable (%s: %s); falling back to standard attention path.",
++            type(exc).__name__,
++            exc,
++        )
++        return None
++
++    use_workspace = os.environ.get("H3_NPU_LASER_WORKSPACE_CACHE", "1") != "0"
++    q_bnsd, k_bnsd, v_bnsd, ws = get_h3_laser_bnsd_buffers(
++        qkv.device,
++        num_heads,
++        total,
++        s_q=s_in,
++    )
++
++    try:
++        scale = float(softmax_scale) * (float(laser_input_scale) ** 2)
++        fast_fa_enabled = os.environ.get("H3_NPU_FAST_FA", "0") == "1"
++        want_unit_scale = (
++            fast_fa_enabled
++            and os.environ.get("H3_NPU_FA_V6_UNIT_SCALE", "0") == "1"
++            and os.environ.get("H3_NPU_FAST_QKV_BNSD", "0") == "1"
++            and rope_table.dtype == torch.bfloat16
++        )
++        q_scale_applied = False
++        fa_scale = scale
++        if want_unit_scale:
++            try:
++                from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_fa import is_h3_fast_fa_available
++                from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_qkv_bnsd import (
++                    is_h3_fast_qkv_bnsd_scaled_available,
++                    run_h3_fast_qkv_bnsd,
++                )
++
++                if is_h3_fast_fa_available(qkv.device) and is_h3_fast_qkv_bnsd_scaled_available(qkv.device):
++                    rope_c = rope_table if rope_table.is_contiguous() else rope_table[:s_in].contiguous()
++                    qw_c = q_weight if q_weight.is_contiguous() else q_weight.contiguous()
++                    kw_c = k_weight if k_weight.is_contiguous() else k_weight.contiguous()
++                    if run_h3_fast_qkv_bnsd(
++                        qkv,
++                        qw_c,
++                        kw_c,
++                        rope_c,
++                        q_bnsd,
++                        k_bnsd,
++                        v_bnsd,
++                        num_heads=num_heads,
++                        kv_seqlen=kv_seqlen,
++                        eps=float(eps),
++                        q_scale=scale,
++                    ):
++                        q_scale_applied = True
++                        fa_scale = 1.0
++            except Exception:
++                q_scale_applied = False
++                fa_scale = scale
++
++        if not q_scale_applied:
++            fused_kwargs: dict[str, object] = {
++                "kv_seqlen": kv_seqlen,
++                "eps": float(eps),
++                "num_heads": num_heads,
++            }
++            if total != s_in:
++                fused_kwargs["s_pad"] = total
++            fused_qkv_norm_rope_to_laser_bnsd(
++                qkv,
++                q_weight,
++                k_weight,
++                rope_table,
++                q_bnsd,
++                k_bnsd,
++                v_bnsd,
++                **fused_kwargs,
++            )
++        if ws is not None:
++            ws.q_zeroed_seq = s_in
++            ws.k_zeroed_seq = kv_seqlen
++            ws.zeroed_dim = _LASER_DIM_BASE
++
++        kv_rem = kv_seqlen % _LASER_SEQLEN_BASE
++        pre_tokens = (_LASER_SEQLEN_BASE - kv_rem) if kv_rem != 0 else _LASER_MAX_TOKEN
++        if fast_fa_enabled:
++            try:
++                fast_out = run_h3_fast_fa_from_bnsd(
++                    q_bnsd,
++                    k_bnsd,
++                    v_bnsd,
++                    s_q=s_in,
++                    s_kv=kv_seqlen,
++                    sm_scale=float(fa_scale),
++                    out_dst=out_dst,
++                    ws=ws,
++                )
++                if fast_out is not None:
++                    logger.info_once(
++                        "NPU Fast FA (DAV_2201) path=fused_triton_qkv_direct_h3_fast_fa S_in=%d S_pad=%d kv_seqlen=%d "
++                        "num_heads=%d rope_dtype=%s out_bsnd_reuse=%s scale=%.6f unit_scale=%s (direct BSND, zero transpose).",
++                        s_in,
++                        total,
++                        kv_seqlen,
++                        num_heads,
++                        rope_table.dtype,
++                        bool(ws is not None and ws.out_bsnd is not None and out_dst is None),
++                        fa_scale,
++                        q_scale_applied,
++                    )
++                    return fast_out
++            except Exception as exc:
++                logger.warning_once(
++                    "H3 Fast FA (DAV_2201) dispatch failed (%s: %s); falling back to mindiesd.la.",
++                    type(exc).__name__,
++                    exc,
++                )
++        _, out = mindiesd_ops.laser_attention(
++            q_bnsd,
++            k_bnsd,
++            v_bnsd,
++            None,
++            None,
++            None,
++            float(fa_scale),
++            num_heads,
++            "BNSD",
++            1.0,
++            pre_tokens,
++            1,
++            True,
++        )
++    except Exception as exc:
++        if ws is not None:
++            ws.q_zeroed_seq = total
++            ws.k_zeroed_seq = total
++            ws.zeroed_dim = _LASER_DIM_BASE
++        logger.warning_once(
++            "Fused QKV->Laser NPU path failed (%s: %s); falling back to standard QK-Norm/RoPE + attention.",
++            type(exc).__name__,
++            exc,
++        )
++        return None
++
++    logger.info_once(
++        "NPU Laser Attention path=fused_triton_qkv_direct_laser S_in=%d S_pad=%d kv_seqlen=%d "
++        "num_heads=%d rope_dtype=%s workspace_reuse=%s out_bsnd_reuse=%s "
++        "pre_tokens=%d scale=%.6f out_dtype=%s.",
++        s_in,
++        total,
++        kv_seqlen,
++        num_heads,
++        rope_table.dtype,
++        use_workspace,
++        bool(ws is not None and ws.out_bsnd is not None),
++        pre_tokens,
++        scale,
++        out.dtype,
++    )
++
++    if s_in < total:
++        out = out[:, :, :s_in, :]
++    if out_dst is not None:
++        if out.dtype != out_dst.dtype:
++            out = out.to(out_dst.dtype)
++        with torch.no_grad():
++            out_dst.view(1, s_in, num_heads, _LASER_DIM_BASE).copy_(out.transpose(1, 2))
++        return out_dst
++    if ws is not None and ws.out_bsnd is not None:
++        with torch.no_grad():
++            ws.out_bsnd.copy_(out.transpose(1, 2))
++        return ws.out_bsnd.view(s_in, num_heads * _LASER_DIM_BASE)
++    if out.dtype != qkv.dtype:
++        out = out.to(qkv.dtype)
++    return out.transpose(1, 2).reshape(s_in, num_heads * _LASER_DIM_BASE).contiguous()
++
++
+ @cache
+ def _get_npu_compressed_causal_mask(device: torch.device) -> torch.Tensor:
+     """Return the shared block mask used by NPU right-down causal attention."""
+@@ -1208,20 +1776,24 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
+                 inner_precise=inner_precise,
+             )
+ 
+-        from mindiesd import attention_forward
+-
+         # Opt-in mask-free paths (mirror the CUDA cu_seqlens behavior): the
+         # model marks extra["npu_attn_varlen"] and carries packed metadata, so
+         # the padding document is excluded without reading or materializing
+         # the quadratic full_qk mask.
++        #   - H3_NPU_ATTN_BACKEND_OVERRIDE=bsnd_fa: opt-in A/B benchmark path
++        #     using torch_npu.npu_fusion_attention(..., input_layout="BSND")
++        #     on prefix-sliced K/V;
+         #   - default: packed varlen via mindiesd attention_forward_varlen;
+         #   - when MINDIE_SD_FA_TYPE=ascend_laser_attention: prefix K/V
+         #     slicing via mindiesd attention_forward (so the env-selected op
+         #     type is honored; the TND varlen op cannot be).
+         extra = attn_metadata.extra if attn_metadata else {}
+         if extra.get("npu_attn_varlen", False):
+-            if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention":
+-                out = self._forward_prefix_kv_slice_npu(query, key, value, extra)
++            backend_override = os.environ.get("H3_NPU_ATTN_BACKEND_OVERRIDE", "").strip().lower()
++            if backend_override == "bsnd_fa":
++                out = self._forward_bsnd_fa_override_npu(query, key, value, extra, attn_metadata)
++            elif os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention":
++                out = self._forward_prefix_kv_slice_npu(query, key, value, extra, attn_metadata)
+             else:
+                 out = self._forward_varlen_packed_npu(query, key, value, extra)
+             if out is not None:
+@@ -1246,6 +1818,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
+         # So reuse SDPA's mask reshape logic: [B, S] -> [B, 1, Sq, Skv]
+         attention_mask = _maybe_reshape_attn_mask(query, key, attention_mask, mask_mode="full_qk")
+ 
++        from mindiesd import attention_forward
++
+         layout = self.qkv_layout or "BNSD"
+         return attention_forward(
+             query,
+@@ -1400,12 +1974,283 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
+         )
+         return out.unsqueeze(0)
+ 
++    @staticmethod
++    def _is_laser_scale_absorbed(
++        attn_metadata: AttentionMetadata | None,
++        extra: dict,
++    ) -> bool:
++        """Return True iff the caller absorbed Laser's 1/S and *S factors into weights."""
++        if os.environ.get("H3_NPU_LASER_ABSORB_SCALE") != "1":
++            return False
++        return bool(
++            getattr(attn_metadata, "laser_scale_absorbed", False)
++            or extra.get("laser_scale_absorbed", False)
++        )
++
++    def _forward_bsnd_fa_override_npu(
++        self,
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        extra: dict,
++        attn_metadata: AttentionMetadata | None = None,
++    ) -> torch.Tensor | None:
++        """Opt-in benchmark override (``H3_NPU_ATTN_BACKEND_OVERRIDE=bsnd_fa``).
++
++        Runs ``torch_npu.npu_fusion_attention(..., input_layout="BSND")`` on
++        prefix-sliced K/V so BSND FusionAttention can be A/B benchmarked
++        against Laser Attention without code changes. Honors absorbed
++        ``laser_input_scale`` when ``H3_NPU_LASER_ABSORB_SCALE=1`` is active.
++        """
++        resolved = self._resolve_packed_seq_npu(query, key, extra)
++        if resolved is None:
++            return None
++        _, seq_k = resolved
++        used_k = seq_k[0]
++        key = key[:, :used_k]
++        value = value[:, :used_k]
++
++        input_scale_raw = extra.get("laser_input_scale")
++        input_scale = (
++            float(input_scale_raw)
++            if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1
++            else 1.0
++        )
++        scale_absorbed = input_scale > 1 and self._is_laser_scale_absorbed(attn_metadata, extra)
++        softmax_scale = self.softmax_scale * (input_scale**2) if scale_absorbed else self.softmax_scale
++
++        return self._npu_fusion_attention(
++            query,
++            key,
++            value,
++            atten_mask=None,
++            sparse_mode=0,
++            softmax_scale=softmax_scale,
++            inner_precise=0,
++        )
++
++    @staticmethod
++    def _forward_laser_fast_npu(
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        scale: float,
++        mode: str,
++    ) -> torch.Tensor | None:
++        """Fast Laser Attention wrapper bypassing ``attention_forward`` dispatch
++        and redundant preprocess copies (gated by ``H3_NPU_LASER_FAST_PREPROCESS``).
++
++        - ``mode == "1"``: exact BF16 Q/K + single-copy fused V transpose/cast/pad
++          (zero precision loss; uses ``mindiesd.la_preprocess`` automatically when
++          inputs are already FP16, and skips all padding/unpadding when 256-aligned).
++        - ``mode == "la_preprocess"``: opt-in AscendC ``la_preprocess`` path for
++          A/B benchmarking on A3 (converts Q/K/V -> FP16 BNSD in one kernel),
++          falling back to the exact BNSD path if unavailable or failing.
++
++        Returns ``None`` when the shape/platform is ineligible or an op error
++        occurs so the caller falls back cleanly to ``mindiesd.attention_forward``.
++        """
++        if _mindiesd_is_a5_device():
++            return None
++        if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
++            return None
++        batch, q_seqlen, num_heads, head_dim = query.shape
++        kv_seqlen = key.shape[1]
++        if (
++            q_seqlen < _LASER_MIN_SEQLEN
++            or kv_seqlen < _LASER_MIN_SEQLEN
++            or head_dim > _LASER_MAX_DIM
++            or query.dtype not in (torch.bfloat16, torch.float16)
++            or key.dtype != query.dtype
++            or key.shape != (batch, kv_seqlen, num_heads, head_dim)
++            or value.shape != (batch, kv_seqlen, num_heads, head_dim)
++        ):
++            return None
++
++        try:
++            from mindiesd.layers import _custom_ops as mindiesd_ops
++        except Exception:
++            return None
++
++        q_rem = q_seqlen % _LASER_SEQLEN_BASE
++        q_seq_pad = q_seqlen if q_rem == 0 else q_seqlen + (_LASER_SEQLEN_BASE - q_rem)
++        kv_rem = kv_seqlen % _LASER_SEQLEN_BASE
++        kv_seq_pad = kv_seqlen if kv_rem == 0 else kv_seqlen + (_LASER_SEQLEN_BASE - kv_rem)
++        d_rem = head_dim % _LASER_DIM_BASE
++        dim_pad = head_dim if d_rem == 0 else head_dim + (_LASER_DIM_BASE - d_rem)
++        pre_tokens = (_LASER_SEQLEN_BASE - kv_rem) if kv_rem != 0 else _LASER_MAX_TOKEN
++
++        new_query: torch.Tensor | None = None
++        new_key: torch.Tensor | None = None
++        new_value: torch.Tensor | None = None
++        preprocess_kind = "bnsd_exact"
++        used_workspace = False
++        ws: _LaserBNSDWorkspace | None = None
++        reuse_out_bsnd = os.environ.get("H3_NPU_LASER_REUSE_OUT_BSND") == "1"
++
++        use_la_preprocess = (
++            head_dim == _LASER_DIM_BASE
++            and (query.dtype == torch.float16 or mode == "la_preprocess")
++            and hasattr(mindiesd_ops, "laser_attention_preprocess")
++        )
++        if use_la_preprocess:
++            try:
++                q_in = query if query.is_contiguous() else query.contiguous()
++                k_in = key if key.is_contiguous() else key.contiguous()
++                v_in = value if value.is_contiguous() else value.contiguous()
++                cand_q, cand_k, cand_v = mindiesd_ops.laser_attention_preprocess(
++                    q_in,
++                    k_in,
++                    v_in,
++                    _LASER_SEQLEN_BASE,
++                )
++                if (
++                    cand_q.shape == (batch, num_heads, q_seq_pad, dim_pad)
++                    and cand_k.shape == (batch, num_heads, kv_seq_pad, dim_pad)
++                    and cand_v.shape == (batch, num_heads, kv_seq_pad, dim_pad)
++                ):
++                    new_query, new_key, new_value = cand_q, cand_k, cand_v
++                    preprocess_kind = "la_preprocess"
++            except Exception as exc:
++                logger.warning_once(
++                    "mindiesd.la_preprocess unavailable or failed (%s: %s); using exact BNSD Laser preprocess.",
++                    type(exc).__name__,
++                    exc,
++                )
++
++        if new_query is None or new_key is None or new_value is None:
++            if _laser_workspace_cache_enabled(query, key, value):
++                ws = _get_or_alloc_laser_bnsd_workspace(
++                    device=query.device,
++                    batch=batch,
++                    num_heads=num_heads,
++                    q_seq_pad=q_seq_pad,
++                    kv_seq_pad=kv_seq_pad,
++                    dim_pad=dim_pad,
++                    q_dtype=query.dtype,
++                    k_dtype=key.dtype,
++                    v_dtype=torch.float16,
++                    need_out_bsnd=reuse_out_bsnd,
++                    q_seqlen=q_seqlen,
++                    head_dim=head_dim,
++                    out_dtype=query.dtype,
++                )
++                prev_q_zeroed = ws.q_zeroed_seq
++                prev_k_zeroed = ws.k_zeroed_seq
++                prev_dim_zeroed = ws.zeroed_dim
++                try:
++                    with torch.no_grad():
++                        new_q_zeroed, new_dim_zeroed = _fill_laser_bnsd_buffer(
++                            ws.q_bnsd,
++                            query,
++                            q_seqlen,
++                            q_seq_pad,
++                            head_dim,
++                            dim_pad,
++                            prev_zeroed_seq=prev_q_zeroed,
++                            prev_zeroed_dim=prev_dim_zeroed,
++                        )
++                        new_k_zeroed, _ = _fill_laser_bnsd_buffer(
++                            ws.k_bnsd,
++                            key,
++                            kv_seqlen,
++                            kv_seq_pad,
++                            head_dim,
++                            dim_pad,
++                            prev_zeroed_seq=prev_k_zeroed,
++                            prev_zeroed_dim=prev_dim_zeroed,
++                        )
++                        _fill_laser_bnsd_buffer(
++                            ws.v_bnsd,
++                            value,
++                            kv_seqlen,
++                            kv_seq_pad,
++                            head_dim,
++                            dim_pad,
++                            prev_zeroed_seq=prev_k_zeroed,
++                            prev_zeroed_dim=prev_dim_zeroed,
++                        )
++                    ws.q_zeroed_seq = new_q_zeroed
++                    ws.k_zeroed_seq = new_k_zeroed
++                    ws.zeroed_dim = new_dim_zeroed
++                except Exception:
++                    ws.q_zeroed_seq = q_seq_pad
++                    ws.k_zeroed_seq = kv_seq_pad
++                    ws.zeroed_dim = dim_pad
++                    raise
++                new_query, new_key, new_value = ws.q_bnsd, ws.k_bnsd, ws.v_bnsd
++                used_workspace = True
++            else:
++                new_query = _prepare_laser_bnsd_tensor(query, q_seqlen, q_seq_pad, head_dim, dim_pad, query.dtype)
++                new_key = _prepare_laser_bnsd_tensor(key, kv_seqlen, kv_seq_pad, head_dim, dim_pad, key.dtype)
++                new_value = _prepare_laser_bnsd_tensor(value, kv_seqlen, kv_seq_pad, head_dim, dim_pad, torch.float16)
++
++        try:
++            _, out = mindiesd_ops.laser_attention(
++                new_query,
++                new_key,
++                new_value,
++                None,
++                None,
++                None,
++                float(scale),
++                num_heads,
++                "BNSD",
++                1.0,
++                pre_tokens,
++                1,
++                True,
++            )
++        except Exception as exc:
++            logger.warning_once(
++                "Direct mindiesd laser_attention fast path failed (%s: %s); falling back to attention_forward.",
++                type(exc).__name__,
++                exc,
++            )
++            return None
++
++        q_aligned = q_seqlen == q_seq_pad
++        kv_aligned = kv_seqlen == kv_seq_pad
++        d_aligned = head_dim == dim_pad
++        logger.info_once(
++            "NPU Laser Attention path=direct_ops_laser q_shape=%s kv_seqlen=%d "
++            "dtypes=(q=%s,k=%s,v=%s) aligned=(q=%s,kv=%s,d=%s) preprocess=%s "
++            "workspace_reuse=%s out_bsnd_reuse=%s pre_tokens=%d out_dtype=%s.",
++            tuple(query.shape),
++            kv_seqlen,
++            new_query.dtype,
++            new_key.dtype,
++            new_value.dtype,
++            q_aligned,
++            kv_aligned,
++            d_aligned,
++            preprocess_kind,
++            used_workspace,
++            bool(reuse_out_bsnd and ws is not None and ws.out_bsnd is not None),
++            pre_tokens,
++            out.dtype,
++        )
++
++        if not q_aligned or not d_aligned:
++            out = out[:, :, :q_seqlen, :head_dim]
++        if reuse_out_bsnd and ws is not None and ws.out_bsnd is not None:
++            with torch.no_grad():
++                ws.out_bsnd.copy_(out.transpose(1, 2))
++            return ws.out_bsnd
++        if out.dtype != query.dtype:
++            out = out.to(query.dtype)
++        # Keep zero-copy BNSD-transposed view by default: avoids a redundant
++        # strided BNSD->BSND transpose before Ulysses reverse All-to-All and
++        # prevents cross-call output aliasing.
++        return out.transpose(1, 2)
++
+     def _forward_prefix_kv_slice_npu(
+         self,
+         query: torch.Tensor,
+         key: torch.Tensor,
+         value: torch.Tensor,
+         extra: dict,
++        attn_metadata: AttentionMetadata | None = None,
+     ) -> torch.Tensor | None:
+         """Mask-free attention by slicing K/V to the valid prefix (zero-copy
+         views), then mindiesd attention_forward without a mask.
+@@ -1425,6 +2270,12 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
+         are divided by the factor, the kernel scale_value is multiplied by its
+         square, and the output is scaled back. Absent or invalid factor means
+         no pre-scaling.
++
++        When ``H3_NPU_LASER_ABSORB_SCALE=1`` and ``attn_metadata.laser_scale_absorbed``
++        (or ``extra["laser_scale_absorbed"]``) is True, the caller has already
++        absorbed ``1 / input_scale`` into Q/K/V weights and ``* input_scale``
++        into ``out_proj``, so the elementwise divide/multiply kernels are
++        skipped while keeping ``scale *= input_scale**2``.
+         """
+         resolved = self._resolve_packed_seq_npu(query, key, extra)
+         if resolved is None:
+@@ -1432,14 +2283,13 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
+         _, seq_k = resolved
+         used_k = seq_k[0]  # real document length (first cumulative end)
+ 
+-        from mindiesd import attention_forward
+-
+         # mindiesd always takes BSND input regardless of `layout`; the arg
+         # selects the op-internal layout and laser only supports BNSD, so do
+         # NOT forward the model's qkv_layout ("BSND" for MiniMax-H3) here.
+         layout = "BNSD"
+-        key = key[:, :used_k]
+-        value = value[:, :used_k]
++        if used_k < key.shape[1]:
++            key = key[:, :used_k]
++            value = value[:, :used_k]
+ 
+         input_scale_raw = extra.get("laser_input_scale")
+         if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
+@@ -1447,7 +2297,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
+         else:
+             input_scale = 1.0
+         preserve_input_range = input_scale > 1
+-        if preserve_input_range:
++        scale_absorbed = preserve_input_range and self._is_laser_scale_absorbed(attn_metadata, extra)
++        if preserve_input_range and not scale_absorbed:
+             query = query / input_scale
+             key = key / input_scale
+             value = value / input_scale
+@@ -1456,7 +2307,36 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
+             scale *= input_scale**2
+ 
+         def _postprocess(out: torch.Tensor) -> torch.Tensor:
+-            return out * input_scale if preserve_input_range else out
++            return out * input_scale if (preserve_input_range and not scale_absorbed) else out
++
++        fast_preprocess_mode = os.environ.get("H3_NPU_LASER_FAST_PREPROCESS", "").strip().lower()
++        if fast_preprocess_mode in ("1", "la_preprocess"):
++            fast_out = self._forward_laser_fast_npu(query, key, value, scale, fast_preprocess_mode)
++            if fast_out is not None:
++                return _postprocess(fast_out)
++            if query.ndim == 4 and query.shape[1] >= _LASER_MIN_SEQLEN and key.shape[1] >= _LASER_MIN_SEQLEN:
++                logger.warning_once(
++                    "NPU Laser Attention eligible shape q_shape=%s kv_seqlen=%d fell back from "
++                    "direct_ops_laser (mode=%r) to attention_forward_fallback.",
++                    tuple(query.shape),
++                    key.shape[1],
++                    fast_preprocess_mode,
++                )
++
++        logger.info_once(
++            "NPU Laser Attention path=attention_forward_fallback q_shape=%s kv_seqlen=%d "
++            "dtype=%s aligned=(q=%s,kv=%s,d=%s) fast_mode=%r scale_absorbed=%s.",
++            tuple(query.shape),
++            key.shape[1],
++            query.dtype,
++            query.shape[1] % _LASER_SEQLEN_BASE == 0,
++            key.shape[1] % _LASER_SEQLEN_BASE == 0,
++            query.shape[3] % _LASER_DIM_BASE == 0,
++            fast_preprocess_mode or "off",
++            scale_absorbed,
++        )
++
++        from mindiesd import attention_forward
+ 
+         return _postprocess(
+             attention_forward(

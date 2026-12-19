@@ -1,0 +1,791 @@
+diff --git a/vllm_omni/diffusion/models/minimax_h3/encoder.py b/vllm_omni/diffusion/models/minimax_h3/encoder.py
+index 8ef601ea08c9eb483f971d136998d6574862e8fd..092580060b8a8f6f1f5f5967203d9c21ba138f02 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/encoder.py
++++ b/vllm_omni/diffusion/models/minimax_h3/encoder.py
+@@ -31,8 +31,10 @@ complete ``[seq, 5120]`` hidden state.
+ from __future__ import annotations
+ 
+ import itertools
++import os
+ import re
+-from collections.abc import Iterable
++import sys
++from collections.abc import Iterable, Sequence
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -55,6 +57,72 @@ MINIMAX_H3_QWEN3VL_HIDDEN_DIM = 5120
+ logger = init_logger(__name__)
+ 
+ 
++def _encoder_fast_enabled() -> bool:
++    return os.environ.get("H3_NPU_ENCODER_FAST", "0") == "1"
++
++
++def _encoder_safe_opts_enabled() -> bool:
++    """Zero-drift TextEncoder optimizations (lossless FRACTAL_NZ, O(1) load_to_device,
++    on-device return without redundant broadcast, cached FP32 rotary inv_freq, and
++    exact pure-text M-RoPE positions). Preserves separate reference Q/K/V and
++    Gate/Up GEMMs, reference RMSNorm, reference SwiGLU, and reference RoPE."""
++    raw = os.environ.get("H3_NPU_ENCODER_SAFE_OPTS")
++    if raw is None or not raw.strip():
++        return True
++    return raw.strip() == "1"
++
++
++def _encoder_fast_rope_enabled() -> bool:
++    if not _encoder_fast_enabled():
++        return False
++    raw = os.environ.get("H3_NPU_ENCODER_FAST_ROPE")
++    if raw is None or not raw.strip():
++        return True
++    return raw.strip() == "1"
++
++
++def _encoder_fast_gqa_enabled() -> bool:
++    raw = os.environ.get("H3_NPU_ENCODER_GQA")
++    if raw is not None and raw.strip():
++        return raw.strip() == "1"
++    return _encoder_fast_enabled()
++
++
++def _is_npu_tensor(tensor: torch.Tensor) -> bool:
++    return tensor.device.type == "npu"
++
++
++def _get_torch_npu() -> Any:
++    mod = sys.modules.get("torch_npu")
++    if mod is not None:
++        return mod
++    try:
++        import torch_npu
++
++        return torch_npu
++    except ImportError:
++        return None
++
++
++_NPU_ENCODER_ROTARY_FAILED = False
++_NPU_ENCODER_GQA_FAILED = False
++
++
++def _skip_vision_tower_enabled() -> bool:
++    return os.environ.get("H3_NPU_SKIP_VISION_TOWER", "0") == "1"
++
++
++def _weight_nz_enabled() -> bool:
++    return os.environ.get("H3_NPU_WEIGHT_NZ", "0") == "1"
++
++
++def _encoder_weight_nz_enabled() -> bool:
++    raw = os.environ.get("H3_NPU_ENCODER_WEIGHT_NZ")
++    if raw is not None and raw.strip():
++        return raw.strip() == "1"
++    return _weight_nz_enabled()
++
++
+ def _validate_encoder_quant_config(quant_config: QuantizationConfig | None) -> None:
+     if (
+         quant_config is not None
+@@ -416,13 +484,83 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+     return torch.cat((-x2, x1), dim=-1)
+ 
+ 
++def _bnsd_rotary_shape_is_supported(hidden_states: torch.Tensor) -> bool:
++    """Return whether CANN's half-mode BNSD rotary tiler supports ``hidden_states``.
++
++    For aligned head dimensions, CANN's BNSD path requires
++    ``batch * num_heads <= seq_len * 8``; shorter sequences or unaligned head
++    dims use BSND layout, which avoids the short-sequence limit.
++    """
++    if hidden_states.ndim != 4:
++        return False
++    batch_size, num_heads, seq_len, head_dim = hidden_states.shape
++    element_size = hidden_states.element_size()
++    if head_dim % 2 != 0 or element_size <= 0 or 32 % element_size != 0:
++        return False
++    half_dim_alignment = 32 // element_size
++    return head_dim // 2 % half_dim_alignment == 0 and batch_size * num_heads <= seq_len * 8
++
++
++def _npu_rotary_mul_bnsd(
++    torch_npu: Any,
++    x: torch.Tensor,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
++    cos_bnsd: torch.Tensor,
++    sin_bnsd: torch.Tensor,
++) -> torch.Tensor:
++    if _bnsd_rotary_shape_is_supported(x):
++        return torch_npu.npu_rotary_mul(x, cos_bnsd, sin_bnsd, "half")
++    x_bsnd = x.transpose(1, 2).contiguous()
++    cos_bsnd = cos.unsqueeze(2)
++    sin_bsnd = sin.unsqueeze(2)
++    if not cos_bsnd.is_contiguous():
++        cos_bsnd = cos_bsnd.contiguous()
++    if not sin_bsnd.is_contiguous():
++        sin_bsnd = sin_bsnd.contiguous()
++    out_bsnd = torch_npu.npu_rotary_mul(x_bsnd, cos_bsnd, sin_bsnd, "half")
++    return out_bsnd.transpose(1, 2)
++
++
+ def _apply_rotary_pos_emb(
+     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+-    cos = cos.unsqueeze(1)
+-    sin = sin.unsqueeze(1)
+-    q_embed = (q * cos) + (_rotate_half(q) * sin)
+-    k_embed = (k * cos) + (_rotate_half(k) * sin)
++    global _NPU_ENCODER_ROTARY_FAILED
++    cos_bnsd = cos.unsqueeze(1)
++    sin_bnsd = sin.unsqueeze(1)
++    if (
++        not _NPU_ENCODER_ROTARY_FAILED
++        and _encoder_fast_rope_enabled()
++        and _is_npu_tensor(q)
++        and _is_npu_tensor(k)
++        and q.ndim == 4
++        and k.ndim == 4
++        and cos.ndim == 3
++        and sin.ndim == 3
++        and q.dtype == k.dtype
++    ):
++        torch_npu = _get_torch_npu()
++        if torch_npu is not None and hasattr(torch_npu, "npu_rotary_mul"):
++            try:
++                c = cos if cos.dtype == q.dtype else cos.to(q.dtype)
++                s = sin if sin.dtype == q.dtype else sin.to(q.dtype)
++                c_bnsd = cos_bnsd if cos_bnsd.dtype == q.dtype else c.unsqueeze(1)
++                s_bnsd = sin_bnsd if sin_bnsd.dtype == q.dtype else s.unsqueeze(1)
++                if not c_bnsd.is_contiguous():
++                    c_bnsd = c_bnsd.contiguous()
++                if not s_bnsd.is_contiguous():
++                    s_bnsd = s_bnsd.contiguous()
++                q_embed = _npu_rotary_mul_bnsd(torch_npu, q, c, s, c_bnsd, s_bnsd)
++                k_embed = _npu_rotary_mul_bnsd(torch_npu, k, c, s, c_bnsd, s_bnsd)
++                return q_embed, k_embed
++            except Exception as exc:
++                _NPU_ENCODER_ROTARY_FAILED = True
++                logger.warning(
++                    "H3 NPU encoder npu_rotary_mul failed (%r); falling back to eager RoPE.",
++                    exc,
++                )
++    q_embed = (q * cos_bnsd) + (_rotate_half(q) * sin_bnsd)
++    k_embed = (k * cos_bnsd) + (_rotate_half(k) * sin_bnsd)
+     return q_embed, k_embed
+ 
+ 
+@@ -431,8 +569,34 @@ def _scaled_dot_product_attention(
+     key: torch.Tensor,
+     value: torch.Tensor,
+ ) -> torch.Tensor:
+-    """Run causal SDPA with the reference expanded-K/V GQA behavior."""
+-    num_key_value_groups = query.shape[1] // key.shape[1]
++    """Run causal SDPA with native Ascend GQA when enabled, else expanded K/V."""
++    global _NPU_ENCODER_GQA_FAILED
++    num_heads = query.shape[1]
++    num_kv_heads = key.shape[1]
++    num_key_value_groups = num_heads // num_kv_heads
++    if (
++        num_key_value_groups != 1
++        and not _NPU_ENCODER_GQA_FAILED
++        and _encoder_fast_gqa_enabled()
++        and _is_npu_tensor(query)
++        and num_kv_heads == value.shape[1]
++        and num_heads % num_kv_heads == 0
++    ):
++        try:
++            return F.scaled_dot_product_attention(
++                query,
++                key,
++                value,
++                dropout_p=0.0,
++                is_causal=True,
++                enable_gqa=True,
++            )
++        except (TypeError, RuntimeError) as exc:
++            _NPU_ENCODER_GQA_FAILED = True
++            logger.warning(
++                "H3 NPU encoder SDPA enable_gqa=True failed (%r); falling back to repeat_interleave.",
++                exc,
++            )
+     if num_key_value_groups != 1:
+         key = key.repeat_interleave(num_key_value_groups, dim=1)
+         value = value.repeat_interleave(num_key_value_groups, dim=1)
+@@ -837,15 +1001,19 @@ class MiniMaxH3Qwen3VLTextAttention(nn.Module):
+         hidden_shape = (*input_shape, -1, self.head_dim)
+         q_local = self.qkv_proj.local_num_heads * self.head_dim
+         kv_local = self.qkv_proj.local_num_kv_heads * self.head_dim
+-        if _is_quantized_linear(self.qkv_proj):
++        nz_split = getattr(self.qkv_proj, "_nz_split_weights", None)
++        if (_is_quantized_linear(self.qkv_proj) or _encoder_fast_enabled()) and nz_split is None:
+             query, key, value = self.qkv_proj(hidden_states).split(
+                 (q_local, kv_local, kv_local),
+                 dim=-1,
+             )
+         else:
+-            q_weight = self.qkv_proj.weight[0:q_local]
+-            k_weight = self.qkv_proj.weight[q_local : q_local + kv_local]
+-            v_weight = self.qkv_proj.weight[q_local + kv_local : q_local + 2 * kv_local]
++            if nz_split is not None:
++                q_weight, k_weight, v_weight = nz_split
++            else:
++                q_weight = self.qkv_proj.weight[0:q_local]
++                k_weight = self.qkv_proj.weight[q_local : q_local + kv_local]
++                v_weight = self.qkv_proj.weight[q_local + kv_local : q_local + 2 * kv_local]
+             # Three separate GEMMs keep the numerics identical to the reference
+             # path (packed QKV changes cuBLAS tiling and shifts bf16 rounding).
+             query = F.linear(hidden_states, q_weight)
+@@ -896,12 +1064,25 @@ class MiniMaxH3Qwen3VLTextMLP(nn.Module):
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+         ip_local = self.gate_up_proj.intermediate_size_per_partition
+-        if _is_quantized_linear(self.gate_up_proj):
+-            gate, up = self.gate_up_proj(x).split(ip_local, dim=-1)
++        nz_split = getattr(self.gate_up_proj, "_nz_split_weights", None)
++        if (_is_quantized_linear(self.gate_up_proj) or _encoder_fast_enabled()) and nz_split is None:
++            gate_up = self.gate_up_proj(x)
++            if x.device.type == "npu":
++                import torch_npu
++
++                x = torch_npu.npu_swiglu(gate_up, dim=-1)
++            else:
++                gate, up = gate_up.split(ip_local, dim=-1)
++                x = F.silu(gate) * up
+         else:
+-            gate = F.linear(x, self.gate_up_proj.weight[0:ip_local])
+-            up = F.linear(x, self.gate_up_proj.weight[ip_local : 2 * ip_local])
+-        x = F.silu(gate) * up
++            if nz_split is not None:
++                gate_weight, up_weight = nz_split
++            else:
++                gate_weight = self.gate_up_proj.weight[0:ip_local]
++                up_weight = self.gate_up_proj.weight[ip_local : 2 * ip_local]
++            gate = F.linear(x, gate_weight)
++            up = F.linear(x, up_weight)
++            x = F.silu(gate) * up
+         return self.down_proj(x)
+ 
+ 
+@@ -939,12 +1120,20 @@ class MiniMaxH3Qwen3VLTextDecoderLayer(nn.Module):
+         self,
+         hidden_states: torch.Tensor,
+         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+-    ) -> torch.Tensor:
+-        residual = hidden_states
+-        hidden_states = self.input_layernorm(hidden_states)
++        residual: torch.Tensor | None = None,
++        *,
++        return_residual: bool = False,
++    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
++        if residual is None:
++            residual = hidden_states
++            hidden_states = self.input_layernorm(hidden_states)
++        else:
++            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+         hidden_states = self.self_attn(hidden_states, position_embeddings=position_embeddings)
+         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+         hidden_states = self.mlp(hidden_states)
++        if return_residual:
++            return hidden_states, residual
+         hidden_states = residual + hidden_states
+         return hidden_states
+ 
+@@ -1008,6 +1197,27 @@ class MiniMaxH3Qwen3VLTextModel(nn.Module):
+     ) -> torch.Tensor:
+         hidden_states = inputs_embeds
+         position_embeddings = self.rotary_emb(hidden_states, positions, inv_freq=rotary_inv_freq)
++        if _encoder_fast_enabled() and len(self.layers) > 0:
++            residual: torch.Tensor | None = None
++            num_deepstack = len(deepstack_visual_embeds) if deepstack_visual_embeds is not None else 0
++            for layer_idx, decoder_layer in enumerate(self.layers):
++                hidden_states, residual = decoder_layer(
++                    hidden_states,
++                    position_embeddings=position_embeddings,
++                    residual=residual,
++                    return_residual=True,
++                )
++                if deepstack_visual_embeds is not None and layer_idx < num_deepstack:
++                    hidden_states = residual + hidden_states
++                    residual = None
++                    hidden_states = self._deepstack_process(
++                        hidden_states,
++                        visual_pos_masks,
++                        deepstack_visual_embeds[layer_idx],
++                    )
++            if residual is not None:
++                hidden_states = residual + hidden_states
++            return hidden_states
+         for layer_idx, decoder_layer in enumerate(self.layers):
+             hidden_states = decoder_layer(hidden_states, position_embeddings=position_embeddings)
+             if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
+@@ -1145,6 +1355,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+         self.image_token_id = 151655
+         self.video_token_id = 151656
+         self._tp_size = 1
++        self._skip_vision_tower = _skip_vision_tower_enabled()
++        self._spatial_merge_size = 2
++        self._on_device = False
++        self._nz_cast_done = False
++        self._rotary_inv_freq_cache: torch.Tensor | None = None
+         if not load_model:
+             return
+ 
+@@ -1187,8 +1402,12 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+             self.quant_config = quant_config
+         _validate_encoder_quant_config(quant_config)
+         dtype = torch.bfloat16
+-        self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
+-        self.vision.to(dtype=dtype)
++        self._spatial_merge_size = int(getattr(getattr(config, "vision_config", None), "spatial_merge_size", 2))
++        if self._skip_vision_tower:
++            self.vision: MiniMaxH3Qwen3VLVisionModel | None = None
++        else:
++            self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
++            self.vision.to(dtype=dtype)
+         self.text_model = MiniMaxH3Qwen3VLTextModel(
+             encoder_group,
+             config.text_config,
+@@ -1199,9 +1418,10 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+         if not isinstance(quant_config, FastH3NVFP4Config):
+             self.text_model.to(dtype=dtype)
+         logger.info(
+-            "MiniMax H3 Qwen3-VL encoder: %d retained decoder layers, text_encoder_tp_size=%d, vision replicated",
++            "MiniMax H3 Qwen3-VL encoder: %d retained decoder layers, text_encoder_tp_size=%d, vision=%s",
+             MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
+             self._tp_size,
++            "skipped" if self._skip_vision_tower else "replicated",
+         )
+ 
+     @property
+@@ -1216,6 +1436,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+         if name == "lm_head.weight" or name == "model.language_model.norm.weight":
+             return None
+         if name.startswith("model.visual."):
++            if self._skip_vision_tower:
++                return None
+             return ("vision." + name[len("model.visual.") :], None)
+         if name.startswith("model.language_model."):
+             rest = name[len("model.language_model.") :]
+@@ -1242,6 +1464,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         from .checkpoint_quantization import FastH3NVFP4Config
+ 
++        self._restore_split_nz_weights()
++        self._nz_cast_done = False
++
+         serialized_map = self.quant_config.weight_map if isinstance(self.quant_config, FastH3NVFP4Config) else {}
+         params = dict(self.named_parameters())
+         loaded: set[str] = set()
+@@ -1260,6 +1485,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+         for name, tensor in weights:
+             if name in serialized_map:
+                 param_name = serialized_map[name]
++                if param_name not in params:
++                    if self._skip_vision_tower and param_name.startswith("vision."):
++                        continue
++                    logger.warning("MiniMax H3 text encoder weight %s has no target parameter", name)
++                    continue
+                 parameter = params[param_name]
+                 parameter.weight_loader(parameter, tensor)
+                 loaded.add(param_name)
+@@ -1282,8 +1512,145 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+         if missing:
+             # Listed in full: this aborts startup, so the message is the only diagnostic.
+             raise RuntimeError(f"MiniMax H3 text encoder weights not loaded: {len(missing)} params: {missing}")
++        self._maybe_cast_weights_nz()
+         return loaded
+ 
++    def _restore_split_nz_weights(self) -> None:
++        """Reassemble any split FRACTAL_NZ QKV/GateUp weights back into contiguous ND parameters."""
++        if not self.is_loaded:
++            return
++        torch_npu = _get_torch_npu()
++        format_cast = getattr(torch_npu, "npu_format_cast", None) if torch_npu is not None else None
++        for module in self.text_model.modules():
++            nz_split = getattr(module, "_nz_split_weights", None)
++            if nz_split is None:
++                continue
++            parts = [
++                (
++                    format_cast(part, 2).contiguous()
++                    if callable(format_cast) and part.device.type == "npu"
++                    else part.contiguous()
++                )
++                for part in nz_split
++            ]
++            module.weight.data = torch.cat(parts, dim=0).contiguous()
++            del module._nz_split_weights
++            del parts
++
++    def _maybe_cast_weights_nz(self) -> None:
++        """Convert resident BF16 text-encoder linear weights to lossless Ascend FRACTAL_NZ (format 29).
++
++        When ``H3_NPU_ENCODER_FAST=1``, casts packed ``qkv_proj`` / ``gate_up_proj`` and
++        ``o_proj`` / ``down_proj`` weights in-place.
++        When ``H3_NPU_ENCODER_FAST=0`` and ``H3_NPU_ENCODER_SAFE_OPTS=1`` (default),
++        splits ``qkv_proj`` into separate ``(q, k, v)`` and ``gate_up_proj`` into separate
++        ``(gate, up)`` contiguous FRACTAL_NZ tensors (0 extra steady-state HBM) alongside
++        in-place FRACTAL_NZ ``o_proj`` / ``down_proj`` — avoiding NZ->ND slice TransData
++        while preserving the exact separate reference GEMMs with zero fusion drift.
++        """
++        fast_mode = _encoder_fast_enabled()
++        safe_opts = _encoder_safe_opts_enabled()
++        if (
++            self._nz_cast_done
++            or not self.is_loaded
++            or not (fast_mode or safe_opts)
++            or not _encoder_weight_nz_enabled()
++            or getattr(self, "_omni_layerwise_enabled", False)
++        ):
++            return
++        modules = [
++            module
++            for module in self.text_model.modules()
++            if isinstance(
++                module,
++                (
++                    MiniMaxH3Qwen3VLQKVParallelLinear,
++                    MiniMaxH3Qwen3VLMergedColumnParallelLinear,
++                    MiniMaxH3Qwen3VLRowParallelLinear,
++                ),
++            )
++            and not _is_quantized_linear(module)
++            and getattr(module, "_nz_split_weights", None) is None
++            and getattr(module, "weight", None) is not None
++            and module.weight.numel() > 0
++            and module.weight.device.type == "npu"
++            and module.weight.dtype == torch.bfloat16
++            and module.weight.ndim == 2
++        ]
++        if not modules:
++            return
++        import torch_npu
++
++        npu_format_cast = getattr(torch_npu, "npu_format_cast", None)
++        if not callable(npu_format_cast):
++            logger.warning("MiniMax H3 Qwen3-VL NZ weights skipped: torch_npu.npu_format_cast unavailable")
++            self._nz_cast_done = True
++            return
++
++        get_opt = getattr(getattr(torch_npu, "_C", None), "_npu_getOption", None)
++        if callable(get_opt):
++            opt = get_opt("ALLOW_INTERNAL_FORMAT")
++            if opt is not None and opt not in (b"enable", "enable", b"1", "1", True):
++                logger.info("MiniMax H3 Qwen3-VL NZ weights skipped: ALLOW_INTERNAL_FORMAT=%r", opt)
++                self._nz_cast_done = True
++                return
++
++        converted_modules = 0
++        converted_matrices = 0
++        for idx, module in enumerate(modules):
++            weight = module.weight
++            rows, cols = int(weight.shape[0]), int(weight.shape[1])
++            if cols % 16 != 0:
++                continue
++            if fast_mode or isinstance(module, (MiniMaxH3Qwen3VLRowParallelLinear, MiniMaxH3Qwen3VLMergedColumnParallelLinear)):
++                if rows % 16 != 0:
++                    continue
++                weight.data = npu_format_cast(weight.data.contiguous(), 29)
++                converted_modules += 1
++                converted_matrices += 1
++            elif isinstance(module, MiniMaxH3Qwen3VLQKVParallelLinear):
++                q_local = module.local_num_heads * module.head_dim
++                kv_local = module.local_num_kv_heads * module.head_dim
++                if rows != q_local + 2 * kv_local or q_local % 16 != 0 or kv_local % 16 != 0:
++                    continue
++                w_nd = weight.data
++                q_nz = npu_format_cast(w_nd[0:q_local].clone(), 29)
++                k_nz = npu_format_cast(w_nd[q_local : q_local + kv_local].clone(), 29)
++                v_nz = npu_format_cast(w_nd[q_local + kv_local : q_local + 2 * kv_local].clone(), 29)
++                module._nz_split_weights = (q_nz, k_nz, v_nz)
++                weight.data = torch.empty((0,), dtype=w_nd.dtype, device=w_nd.device)
++                del w_nd
++                converted_modules += 1
++                converted_matrices += 3
++            elif isinstance(module, MiniMaxH3Qwen3VLMergedColumnParallelLinear):
++                ip_local = module.intermediate_size_per_partition
++                if rows != 2 * ip_local or ip_local % 16 != 0:
++                    continue
++                w_nd = weight.data
++                gate_nz = npu_format_cast(w_nd[0:ip_local].clone(), 29)
++                up_nz = npu_format_cast(w_nd[ip_local : 2 * ip_local].clone(), 29)
++                module._nz_split_weights = (gate_nz, up_nz)
++                weight.data = torch.empty((0,), dtype=w_nd.dtype, device=w_nd.device)
++                del w_nd
++                converted_modules += 1
++                converted_matrices += 2
++            if (idx + 1) % 8 == 0:
++                try:
++                    torch.npu.empty_cache()
++                except Exception:
++                    pass
++        try:
++            torch.npu.empty_cache()
++        except Exception:
++            pass
++        self._nz_cast_done = True
++        logger.info(
++            "MiniMax H3 Qwen3-VL NZ weights (mode=%s): converted %d BF16 linear modules (%d FRACTAL_NZ matrices, 0 extra HBM)",
++            "fused" if fast_mode else "split",
++            converted_modules,
++            converted_matrices,
++        )
++
+     def load_to_device(self) -> None:
+         if not self.is_loaded:
+             return
+@@ -1301,12 +1668,27 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+                 self._omni_non_block_stager = stager
+             stager.load()
+             return
+-        self.vision.to(self.device_target)
++        if (
++            (_encoder_fast_enabled() or _encoder_safe_opts_enabled())
++            and self._on_device
++            and self.text_model.embed_tokens.weight.device == self.device_target
++            and (self.vision is None or self.vision.pos_embed.weight.device == self.device_target)
++        ):
++            self._maybe_cast_weights_nz()
++            return
++        if self.vision is not None:
++            self.vision.to(self.device_target)
+         self.text_model.to(self.device_target)
++        self._on_device = True
++        self._maybe_cast_weights_nz()
+ 
+     def offload_to_cpu(self) -> None:
+         if not self.is_loaded:
+             return
++        self._restore_split_nz_weights()
++        self._on_device = False
++        self._nz_cast_done = False
++        self._rotary_inv_freq_cache = None
+         if getattr(self, "_omni_layerwise_enabled", False):
+             for hook in self._omni_layerwise_hooks:
+                 hook.offload_layer()
+@@ -1321,12 +1703,13 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+                     child.to("cpu")
+                 self._release_omni_component_cache()
+             return
+-        self.vision.to("cpu")
++        if self.vision is not None:
++            self.vision.to("cpu")
+         self.text_model.to("cpu")
+         torch.accelerator.empty_cache()
+ 
+     def _omni_non_block_modules(self) -> list[nn.Module]:
+-        modules = [child for name, child in self.vision.named_children() if name != "blocks"]
++        modules = [child for name, child in self.vision.named_children() if name != "blocks"] if self.vision is not None else []
+         modules.extend(child for name, child in self.text_model.named_children() if name != "layers")
+         return modules
+ 
+@@ -1353,11 +1736,15 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+         video_grid_thw: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         device = self.device_target
++        safe_opts = _encoder_fast_enabled() or _encoder_safe_opts_enabled()
++        pure_text_fast = (
++            safe_opts
++            and pixel_values is None
++            and pixel_values_videos is None
++            and input_ids.device.type == "cpu"
++            and bool(((input_ids != self.image_token_id) & (input_ids != self.video_token_id)).all().item())
++        )
+         ids = input_ids.to(device, torch.long)[None]
+-        attention_mask = torch.ones_like(ids)
+-        mm_types = torch.zeros_like(ids, dtype=torch.int32)
+-        mm_types[ids == self.image_token_id] = 1
+-        mm_types[ids == self.video_token_id] = 2
+ 
+         inputs_embeds = self.text_model.embed_tokens(ids)
+         image_mask = None
+@@ -1366,6 +1753,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+         deepstack_video_embeds: list[torch.Tensor] | None = None
+ 
+         if pixel_values is not None:
++            if self.vision is None:
++                raise RuntimeError(
++                    "Image visual inputs require the Qwen3-VL vision tower, "
++                    "which was skipped via H3_NPU_SKIP_VISION_TOWER=1"
++                )
+             image_embeds, deepstack_image_embeds = self.vision(
+                 pixel_values.to(device, torch.bfloat16),
+                 image_grid_thw.to(device, torch.long),
+@@ -1374,6 +1766,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+             image_mask, _ = self._get_placeholder_mask(ids, inputs_embeds=inputs_embeds, image_features=image_embeds)
+             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+         if pixel_values_videos is not None:
++            if self.vision is None:
++                raise RuntimeError(
++                    "Video visual inputs require the Qwen3-VL vision tower, "
++                    "which was skipped via H3_NPU_SKIP_VISION_TOWER=1"
++                )
+             video_embeds, deepstack_video_embeds = self.vision(
+                 pixel_values_videos.to(device, torch.bfloat16),
+                 video_grid_thw.to(device, torch.long),
+@@ -1389,19 +1786,39 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+             deepstack_video_embeds,
+         )
+ 
+-        positions, _ = _get_rope_index(
+-            ids,
+-            mm_token_type_ids=mm_types,
+-            image_grid_thw=image_grid_thw.to(device, torch.long) if image_grid_thw is not None else None,
+-            video_grid_thw=video_grid_thw.to(device, torch.long) if video_grid_thw is not None else None,
+-            attention_mask=attention_mask,
+-            spatial_merge_size=int(self.vision.config.spatial_merge_size),
+-        )
++        if pure_text_fast:
++            # Pure text with all-ones mask has sequential positions [0..seq_len-1]
++            # on all 3 M-RoPE axes; constructing on device avoids the .tolist() sync
++            # inside _get_rope_index.
++            positions = torch.arange(ids.shape[1], dtype=ids.dtype, device=device).view(1, 1, -1).expand(3, 1, -1)
++        else:
++            attention_mask = torch.ones_like(ids)
++            mm_types = torch.zeros_like(ids, dtype=torch.int32)
++            mm_types[ids == self.image_token_id] = 1
++            mm_types[ids == self.video_token_id] = 2
++            positions, _ = _get_rope_index(
++                ids,
++                mm_token_type_ids=mm_types,
++                image_grid_thw=image_grid_thw.to(device, torch.long) if image_grid_thw is not None else None,
++                video_grid_thw=video_grid_thw.to(device, torch.long) if video_grid_thw is not None else None,
++                attention_mask=attention_mask,
++                spatial_merge_size=self._spatial_merge_size,
++            )
++
++        rotary_inv_freq = None
++        if safe_opts:
++            cached = self._rotary_inv_freq_cache
++            if cached is None or cached.device != device or cached.dtype != torch.float32:
++                cached = self.text_model.rotary_emb._get_inv_freq(device)
++                self._rotary_inv_freq_cache = cached
++            rotary_inv_freq = cached
++
+         hidden = self.text_model(
+             inputs_embeds,
+             positions,
+             visual_pos_masks=visual_pos_masks,
+             deepstack_visual_embeds=deepstack_visual_embeds,
++            rotary_inv_freq=rotary_inv_freq,
+         )[0]
+         expected = (int(ids.shape[1]), MINIMAX_H3_QWEN3VL_HIDDEN_DIM)
+         if tuple(hidden.shape) != expected:
+@@ -1471,6 +1888,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+         image_grid_thw: torch.Tensor | None = None,
+         pixel_values_videos: torch.Tensor | None = None,
+         video_grid_thw: torch.Tensor | None = None,
++        return_on_device: bool = False,
+     ) -> torch.Tensor:
+         if not self.is_loaded:
+             raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
+@@ -1493,10 +1911,93 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+                 pixel_values_videos=pixel_values_videos,
+                 video_grid_thw=video_grid_thw,
+             )
++            if return_on_device:
++                return hidden
+             return hidden.cpu()
+         finally:
+             torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
+ 
++    def _encode_batch_pure_text(
++        self,
++        input_ids_list: Sequence[torch.Tensor],
++        *,
++        return_on_device: bool,
++    ) -> list[torch.Tensor]:
++        device = self.device_target
++        batch_size = len(input_ids_list)
++        orig_lens = [int(ids.shape[0]) for ids in input_ids_list]
++        max_len = max(orig_lens)
++        padded_len = ((max_len + 7) // 8) * 8
++
++        padded_ids = torch.zeros((batch_size, padded_len), dtype=torch.long)
++        for idx, ids in enumerate(input_ids_list):
++            padded_ids[idx, : orig_lens[idx]] = ids
++        ids_dev = padded_ids.to(device, torch.long)
++
++        inputs_embeds = self.text_model.embed_tokens(ids_dev)
++        # Qwen3-VL is strictly causal, so right-padding with 0 does not affect
++        # positions [0..orig_lens[i]-1] for any sequence i in the batch.
++        positions = torch.arange(padded_len, dtype=ids_dev.dtype, device=device).view(1, 1, -1).expand(3, batch_size, -1)
++
++        rotary_inv_freq = None
++        if _encoder_fast_enabled() or _encoder_safe_opts_enabled():
++            cached = self._rotary_inv_freq_cache
++            if cached is None or cached.device != device or cached.dtype != torch.float32:
++                cached = self.text_model.rotary_emb._get_inv_freq(device)
++                self._rotary_inv_freq_cache = cached
++            rotary_inv_freq = cached
++
++        hidden = self.text_model(
++            inputs_embeds,
++            positions,
++            rotary_inv_freq=rotary_inv_freq,
++        )
++        expected_dim = int(getattr(self.text_model, "hidden_size", MINIMAX_H3_QWEN3VL_HIDDEN_DIM))
++        expected = (batch_size, padded_len, expected_dim)
++        if tuple(hidden.shape) != expected:
++            raise ValueError(f"unexpected Qwen3-VL batched hidden shape {tuple(hidden.shape)}, expected {expected}")
++        hidden = hidden.to(torch.bfloat16)
++        if not return_on_device:
++            hidden = hidden.cpu()
++        return [hidden[idx, : orig_lens[idx]].contiguous() for idx in range(batch_size)]
++
++    @torch.inference_mode()
++    def encode_ids_batch(
++        self,
++        input_ids_list: Sequence[torch.Tensor],
++        *,
++        return_on_device: bool = False,
++    ) -> list[torch.Tensor]:
++        """Batch-encode multiple 1-D pure-text token id sequences in one causal forward."""
++        if not self.is_loaded:
++            raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
++        if not input_ids_list:
++            return []
++        for ids in input_ids_list:
++            if ids.ndim != 1:
++                raise ValueError(f"input_ids must be 1-D, got {list(ids.shape)}")
++        if len(input_ids_list) == 1:
++            return [self.encode_ids(input_ids_list[0], return_on_device=return_on_device)]
++        if next(self.parameters()).device.type != self.device_target.type:
++            raise RuntimeError("call load_to_device() before encode_ids_batch()")
++
++        can_batch_pure_text = all(
++            ids.device.type == "cpu"
++            and ids.dtype == torch.int64
++            and int(ids.numel()) > 0
++            and bool(((ids != self.image_token_id) & (ids != self.video_token_id)).all().item())
++            for ids in input_ids_list
++        )
++        if not can_batch_pure_text:
++            return [self.encode_ids(ids, return_on_device=return_on_device) for ids in input_ids_list]
++
++        cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
++        torch.backends.cuda.enable_cudnn_sdp(self.cudnn_sdp)
++        try:
++            return self._encode_batch_pure_text(input_ids_list, return_on_device=return_on_device)
++        finally:
++            torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
++
+     def forward(
+         self,
+         input_ids: torch.Tensor,
+@@ -1505,11 +2006,13 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
+         image_grid_thw: torch.Tensor | None = None,
+         pixel_values_videos: torch.Tensor | None = None,
+         video_grid_thw: torch.Tensor | None = None,
++        return_on_device: bool = False,
+     ) -> torch.Tensor:
+         """Hook-compatible entry point for model-level CPU offloading."""
+-        kwargs = {
++        kwargs: dict[str, Any] = {
+             "pixel_values": pixel_values,
+             "image_grid_thw": image_grid_thw,
++            "return_on_device": return_on_device,
+         }
+         if pixel_values_videos is not None or video_grid_thw is not None:
+             kwargs.update(

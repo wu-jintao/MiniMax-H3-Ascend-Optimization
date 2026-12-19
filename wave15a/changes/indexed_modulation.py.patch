@@ -1,0 +1,1998 @@
+diff --git a/vllm_omni/diffusion/layers/indexed_modulation.py b/vllm_omni/diffusion/layers/indexed_modulation.py
+index 9fd402dec8848c4d5811812b2caa60e13c010e03..4a640ccfa09a3dd116d81a6d16c6527ba8266545 100644
+--- a/vllm_omni/diffusion/layers/indexed_modulation.py
++++ b/vllm_omni/diffusion/layers/indexed_modulation.py
+@@ -4,12 +4,221 @@
+ 
+ from __future__ import annotations
+ 
++import os
++
+ import torch
+ from vllm.triton_utils import tl, triton
+ 
+ # Ascend CANN limits the launch coreDim to uint16.
+ _MAX_1D_GRID_SIZE = 65535
+ 
++# Ascend 910B / 910_93 Vector UB capacity is 192 KB (<= 85-96 KB target per
++# pass to keep hardware Double Buffering enabled without UB spilling).
++# Default fallback matches Ascend 910_9362 (40 AI Vector Cores); launching 48
++# on a 40-VC die causes a +60% wave-tail cliff.
++_NPU_DEFAULT_VECTORCORE_NUM = 40
++_NPU_MAX_EXACT_BLOCK_D = 2688
++_NPU_FALLBACK_MAX_BLOCK_D = 1024
++_NPU_GATE_ROWS_TILE = 4
++_NPU_GATE_BLOCK_D = 768
++_NPU_MOD_R2_ROWS_TILE = 2
++_NPU_VECTORCORE_NUM: int = -1
++
++
++def _get_npu_vectorcore_num() -> int:
++    """Query and cache Ascend Vector Core count for persistent grid sizing.
++
++    Honors optional ``H3_NPU_MOD_NUM_PROGS`` env override (evaluated dynamically)
++    before querying Triton-Ascend ``num_vectorcore`` / ``2 * num_aicore``, then
++    ``torch.npu.get_device_properties``, falling back to ``_NPU_DEFAULT_VECTORCORE_NUM`` (40).
++    """
++    override_raw = os.environ.get("H3_NPU_MOD_NUM_PROGS")
++    if override_raw:
++        try:
++            override_p = int(override_raw)
++        except ValueError:
++            override_p = 0
++        if override_p > 0:
++            return min(override_p, _MAX_1D_GRID_SIZE)
++
++    global _NPU_VECTORCORE_NUM
++    if _NPU_VECTORCORE_NUM > 0:
++        return _NPU_VECTORCORE_NUM
++
++    dev: int = 0
++    try:
++        dev = int(torch.npu.current_device())
++    except Exception:
++        dev = 0
++
++    try:
++        props = triton.runtime.driver.active.utils.get_device_properties(dev)
++        if isinstance(props, dict):
++            num_vc = int(props.get("num_vectorcore", 0) or 0)
++            if num_vc <= 0:
++                num_aic = int(props.get("num_aicore", 0) or 0)
++                if num_aic > 0:
++                    num_vc = num_aic * 2
++        else:
++            num_vc = int(getattr(props, "num_vectorcore", 0) or 0)
++            if num_vc <= 0:
++                num_aic = int(getattr(props, "num_aicore", 0) or 0)
++                if num_aic > 0:
++                    num_vc = num_aic * 2
++        if num_vc > 0:
++            _NPU_VECTORCORE_NUM = num_vc
++            return _NPU_VECTORCORE_NUM
++    except Exception:
++        pass
++
++    try:
++        npu_props = torch.npu.get_device_properties(dev)
++        num_vc = int(getattr(npu_props, "vector_core_num", 0) or 0)
++        if num_vc <= 0:
++            cube_num = int(getattr(npu_props, "cube_core_num", 0) or 0)
++            if cube_num > 0:
++                num_vc = cube_num * 2
++        if num_vc > 0:
++            _NPU_VECTORCORE_NUM = num_vc
++            return _NPU_VECTORCORE_NUM
++    except Exception:
++        pass
++
++    return _NPU_DEFAULT_VECTORCORE_NUM
++
++
++def _npu_mod_hoist_rows2_enabled() -> bool:
++    """Return True iff Wave 4A ROWS=2 UB-hoisted cached-index kernels are enabled.
++
++    Default ON under ``H3_NPU_FAST_MODULATION=1``. Set ``H3_NPU_MOD_HOIST_ROWS2=0``
++    to fall back cleanly to the 1-row cached-index 2-chunk kernels.
++    """
++    raw = os.environ.get("H3_NPU_MOD_HOIST_ROWS2")
++    if raw is not None and raw.strip().lower() in ("0", "false", "no", "off"):
++        return False
++    return True
++
++
++def _needs_i64_offsets(
++    rows: int,
++    row_strides: tuple[int, ...],
++    table_extents: tuple[int, ...] = (),
++) -> bool:
++    """Return True iff element-offset arithmetic approaches signed int32 limits."""
++    max_row_stride = max((abs(int(s)) for s in row_strides), default=0)
++    if rows * max_row_stride >= (1 << 30):
++        return True
++    return any(ext >= (1 << 30) for ext in table_extents)
++
++
++def _npu_fast_modulation_enabled(device_type: str, *tensors: torch.Tensor) -> bool:
++    """Return True iff opt-in UB-safe Ascend Triton modulation is active and safe."""
++    if device_type != "npu" or os.environ.get("H3_NPU_FAST_MODULATION") != "1":
++        return False
++    return all(t.stride(-1) == 1 for t in tensors)
++
++
++def _npu_fast_modulation_elementwise_enabled(device_type: str, *tensors: torch.Tensor) -> bool:
++    """Opt-in gate for legacy 1-row persistent NPU elementwise modulation kernels.
++
++    ``indexed_scale_shift_`` stays on the baseline kernel unless
++    ``H3_NPU_FAST_MODULATION_GATE=1`` is explicitly set. ``indexed_gate`` uses
++    the faster Wave 3 rows-tiled kernel (``_npu_indexed_gate_rows_tiled_kernel``)
++    when eligible under ``H3_NPU_FAST_MODULATION=1`` (with
++    ``H3_NPU_FAST_MODULATION_GATE=0`` as an escape hatch to force baseline).
++    """
++    if os.environ.get("H3_NPU_FAST_MODULATION_GATE") != "1":
++        return False
++    return _npu_fast_modulation_enabled(device_type, *tensors)
++
++
++def _npu_fast_gate_rows_tiled_enabled(
++    device_type: str,
++    rows: int,
++    hidden_size: int,
++    x: torch.Tensor,
++    gate: torch.Tensor,
++    other: torch.Tensor,
++) -> bool:
++    """Return True iff the persistent rows-tiled NPU ``indexed_gate`` kernel is eligible.
++
++    On live Ascend 910_9362 (M_sp=8320, D=5376), processing ``ROWS=4 x BLOCK_D=768``
++    (``5376 = 7 * 768``, 3072 elements/tile in UB) runs 0.332 ms/blk vs 0.481 ms
++    baseline with 0.00e+00 max diff. Set ``H3_NPU_FAST_MODULATION_GATE=0`` to
++    force the baseline kernel.
++    """
++    if os.environ.get("H3_NPU_FAST_MODULATION_GATE") == "0":
++        return False
++    if not _npu_fast_modulation_enabled(device_type, x, gate, other):
++        return False
++    return (
++        rows >= _NPU_GATE_ROWS_TILE
++        and hidden_size > 0
++        and hidden_size % _NPU_GATE_BLOCK_D == 0
++    )
++
++
++def _select_npu_modulation_tile(
++    hidden_size: int,
++    *,
++    prefer_two_chunk: bool = False,
++) -> tuple[str, int, bool]:
++    """Choose UB-safe ``(mode, block_d, exact_tiling)`` for Ascend 910_93.
++
++    For MiniMax-H3 (``hidden_size=5376``):
++      - Default selects ``block_d=2688`` (``5376 = 2 * 2688``), eliminating all
++        34.4% wasted power-of-2 lanes, masks, and ``i32 <`` scalar lowering,
++        while keeping peak UB <= 63.0 KB (< 85 KB Double-Buffering target).
++      - Optional ``H3_NPU_MOD_BLOCK_D`` (e.g. ``1344``) overrides ``block_d``
++        when it cleanly divides ``hidden_size`` and is 16-element aligned.
++      - Arbitrary non-aligned ``hidden_size`` falls back to a masked UB-safe
++        power-of-2 tile ``<= 1024`` (peak UB <= 32 KB).
++    """
++    override_raw = os.environ.get("H3_NPU_MOD_BLOCK_D")
++    if override_raw:
++        try:
++            override_d = int(override_raw)
++        except ValueError:
++            override_d = 0
++        if (
++            16 <= override_d <= _NPU_MAX_EXACT_BLOCK_D
++            and override_d % 16 == 0
++            and hidden_size % override_d == 0
++        ):
++            if prefer_two_chunk and hidden_size == 2 * override_d:
++                return ("two_chunk", override_d, True)
++            return ("tiled", override_d, True)
++
++    if prefer_two_chunk:
++        if hidden_size % 2 == 0:
++            half_d = hidden_size // 2
++            if 32 <= half_d <= _NPU_MAX_EXACT_BLOCK_D and half_d % 32 == 0:
++                return ("two_chunk", half_d, True)
++        for candidate in (2688, 1344, 1024):
++            if hidden_size % candidate == 0:
++                return ("tiled", candidate, True)
++        if 32 <= hidden_size <= _NPU_FALLBACK_MAX_BLOCK_D and hidden_size % 32 == 0:
++            return ("tiled", hidden_size, True)
++    else:
++        for candidate in (2688, 1344, 1024):
++            if hidden_size % candidate == 0:
++                return ("tiled", candidate, True)
++        if 32 <= hidden_size <= _NPU_MAX_EXACT_BLOCK_D and hidden_size % 32 == 0:
++            return ("tiled", hidden_size, True)
++
++    block_d = max(16, min(triton.next_power_of_2(hidden_size), _NPU_FALLBACK_MAX_BLOCK_D))
++    return ("tiled", block_d, False)
++
++
++def _npu_persistent_grid(rows: int) -> tuple[int]:
++    num_programs = min(rows, _get_npu_vectorcore_num(), _MAX_1D_GRID_SIZE)
++    return (max(1, num_programs),)
++
++
++def _npu_persistent_grid_blocks(rows: int, rows_tile: int) -> tuple[int]:
++    num_programs = min(rows // rows_tile, _get_npu_vectorcore_num(), _MAX_1D_GRID_SIZE)
++    return (max(1, num_programs),)
++
+ 
+ def _iter_row_chunks(rows: int):
+     for row_offset in range(0, rows, _MAX_1D_GRID_SIZE):
+@@ -173,6 +382,1321 @@ def _indexed_gate_rms_norm_scale_shift_kernel(
+     )
+ 
+ 
++@triton.jit
++def _npu_indexed_scale_shift_kernel(
++    output_ptr,
++    x_ptr,
++    shift_ptr,
++    scale_ptr,
++    indices_ptr,
++    rows,
++    hidden_size: tl.constexpr,
++    stride_output_row,
++    stride_x_row,
++    stride_shift_row,
++    stride_scale_row,
++    stride_indices,
++    block_d: tl.constexpr,
++    num_chunks: tl.constexpr,
++    exact_tiling: tl.constexpr,
++):
++    """Persistent UB-safe NPU indexed scale/shift kernel (FP32 compute)."""
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    base_rows = rows // num_progs
++    rem = rows - base_rows * num_progs
++    row_start = pid * base_rows + tl.minimum(pid, rem)
++    row_count = base_rows + tl.where(pid < rem, 1, 0)
++
++    col = tl.arange(0, block_d)
++    for r in range(row_count):
++        row = row_start + r
++        row_i64 = row.to(tl.int64)
++        index = tl.load(indices_ptr + row * stride_indices).to(tl.int32)
++        x_row_ptr = x_ptr + row_i64 * stride_x_row
++        out_row_ptr = output_ptr + row_i64 * stride_output_row
++        shift_row_ptr = shift_ptr + index * stride_shift_row
++        scale_row_ptr = scale_ptr + index * stride_scale_row
++
++        if exact_tiling:
++            for c in tl.static_range(num_chunks):
++                off = c * block_d
++                x = tl.load((x_row_ptr + off) + col).to(tl.float32)
++                scale = tl.load((scale_row_ptr + off) + col).to(tl.float32)
++                out = x * (1.0 + scale)
++                shift = tl.load((shift_row_ptr + off) + col).to(tl.float32)
++                tl.store((out_row_ptr + off) + col, out + shift)
++        else:
++            for col_start in range(0, hidden_size, block_d):
++                cols = col_start + col
++                mask = cols < hidden_size
++                x = tl.load(x_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                scale = tl.load(scale_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                out = x * (1.0 + scale)
++                shift = tl.load(shift_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                tl.store(out_row_ptr + cols, out + shift, mask=mask)
++
++
++@triton.jit
++def _npu_indexed_gate_kernel(
++    output_ptr,
++    x_ptr,
++    gate_ptr,
++    other_ptr,
++    indices_ptr,
++    rows,
++    hidden_size: tl.constexpr,
++    stride_output_row,
++    stride_x_row,
++    stride_gate_row,
++    stride_other_row,
++    stride_indices,
++    block_d: tl.constexpr,
++    num_chunks: tl.constexpr,
++    exact_tiling: tl.constexpr,
++):
++    """Persistent UB-safe NPU indexed residual gate kernel (FP32 compute)."""
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    base_rows = rows // num_progs
++    rem = rows - base_rows * num_progs
++    row_start = pid * base_rows + tl.minimum(pid, rem)
++    row_count = base_rows + tl.where(pid < rem, 1, 0)
++
++    col = tl.arange(0, block_d)
++    for r in range(row_count):
++        row = row_start + r
++        row_i64 = row.to(tl.int64)
++        index = tl.load(indices_ptr + row * stride_indices).to(tl.int32)
++        x_row_ptr = x_ptr + row_i64 * stride_x_row
++        other_row_ptr = other_ptr + row_i64 * stride_other_row
++        out_row_ptr = output_ptr + row_i64 * stride_output_row
++        gate_row_ptr = gate_ptr + index * stride_gate_row
++
++        if exact_tiling:
++            for c in tl.static_range(num_chunks):
++                off = c * block_d
++                gate = tl.load((gate_row_ptr + off) + col).to(tl.float32)
++                other = tl.load((other_row_ptr + off) + col).to(tl.float32)
++                prod = gate * other
++                x = tl.load((x_row_ptr + off) + col).to(tl.float32)
++                tl.store((out_row_ptr + off) + col, x + prod)
++        else:
++            for col_start in range(0, hidden_size, block_d):
++                cols = col_start + col
++                mask = cols < hidden_size
++                gate = tl.load(gate_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                other = tl.load(other_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                prod = gate * other
++                x = tl.load(x_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                tl.store(out_row_ptr + cols, x + prod, mask=mask)
++
++
++@triton.jit
++def _npu_indexed_gate_rows_tiled_kernel(
++    output_ptr,
++    x_ptr,
++    gate_ptr,
++    other_ptr,
++    indices_ptr,
++    rows,
++    stride_output_row,
++    stride_x_row,
++    stride_gate_row,
++    stride_other_row,
++    stride_indices,
++    ROWS: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++    num_chunks: tl.constexpr,
++    USE_I64: tl.constexpr = False,
++):
++    """Persistent rows-tiled UB-safe NPU indexed residual gate kernel (FP32 compute).
++
++    Processes ``ROWS x BLOCK_D`` (4 x 768 = 3072 elements) tiles across Vector
++    Cores for ``hidden_size % 768 == 0`` (e.g. H3 ``D=5376 = 7 * 768``), with
++    UB-cached modality gate hoisting across consecutive blocks (reloaded only
++    when ``index != cur_idx``), exact FP32 accumulation, optional int64 offset
++    safety, and clean ``rows % ROWS`` tail handling.
++    """
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    num_full_blocks = rows // ROWS
++    base_blocks = num_full_blocks // num_progs
++    rem_blocks = num_full_blocks - base_blocks * num_progs
++    block_start = pid * base_blocks + tl.minimum(pid, rem_blocks)
++    block_count = base_blocks + tl.where(pid < rem_blocks, 1, 0)
++
++    r_offs = tl.arange(0, ROWS)
++    col = tl.arange(0, BLOCK_D)
++    tail_start = num_full_blocks * ROWS
++    tail_count = rows - tail_start
++
++    if (ROWS == 4) and (num_chunks == 7):
++        # Fast H3 specialized path (D=5376 = 7 * 768): hoist all 7 gate chunks
++        # (21 KB FP32) in UB and reload ONLY on modality index transitions.
++        init_row = tl.where(block_count > 0, block_start * 4, 0)
++        if USE_I64:
++            init_row_off = init_row.to(tl.int64)
++        else:
++            init_row_off = init_row
++        cur_idx = tl.load(indices_ptr + init_row_off * stride_indices).to(tl.int32)
++        if USE_I64:
++            init_idx_off = cur_idx.to(tl.int64)
++        else:
++            init_idx_off = cur_idx
++        g_init_ptr = gate_ptr + init_idx_off * stride_gate_row
++        g0 = tl.load(g_init_ptr + col).to(tl.float32)
++        g1 = tl.load((g_init_ptr + BLOCK_D) + col).to(tl.float32)
++        g2 = tl.load((g_init_ptr + 2 * BLOCK_D) + col).to(tl.float32)
++        g3 = tl.load((g_init_ptr + 3 * BLOCK_D) + col).to(tl.float32)
++        g4 = tl.load((g_init_ptr + 4 * BLOCK_D) + col).to(tl.float32)
++        g5 = tl.load((g_init_ptr + 5 * BLOCK_D) + col).to(tl.float32)
++        g6 = tl.load((g_init_ptr + 6 * BLOCK_D) + col).to(tl.float32)
++
++        for b in range(block_count):
++            row_base = (block_start + b) * 4
++            if USE_I64:
++                row_base_off = row_base.to(tl.int64)
++            else:
++                row_base_off = row_base
++            i0 = tl.load(indices_ptr + row_base_off * stride_indices).to(tl.int32)
++            i1 = tl.load(indices_ptr + (row_base_off + 1) * stride_indices).to(tl.int32)
++            i2 = tl.load(indices_ptr + (row_base_off + 2) * stride_indices).to(tl.int32)
++            i3 = tl.load(indices_ptr + (row_base_off + 3) * stride_indices).to(tl.int32)
++            same_idx = (i0 == i1) & (i0 == i2) & (i0 == i3)
++            if same_idx:
++                if i0 != cur_idx:
++                    cur_idx = i0
++                    if USE_I64:
++                        idx_off_2d = cur_idx.to(tl.int64)
++                    else:
++                        idx_off_2d = cur_idx
++                    g_ptr_2d = gate_ptr + idx_off_2d * stride_gate_row
++                    g0 = tl.load(g_ptr_2d + col).to(tl.float32)
++                    g1 = tl.load((g_ptr_2d + BLOCK_D) + col).to(tl.float32)
++                    g2 = tl.load((g_ptr_2d + 2 * BLOCK_D) + col).to(tl.float32)
++                    g3 = tl.load((g_ptr_2d + 3 * BLOCK_D) + col).to(tl.float32)
++                    g4 = tl.load((g_ptr_2d + 4 * BLOCK_D) + col).to(tl.float32)
++                    g5 = tl.load((g_ptr_2d + 5 * BLOCK_D) + col).to(tl.float32)
++                    g6 = tl.load((g_ptr_2d + 6 * BLOCK_D) + col).to(tl.float32)
++
++                if USE_I64:
++                    row_vec_2d = row_base_off + r_offs.to(tl.int64)
++                else:
++                    row_vec_2d = row_base_off + r_offs
++                x_base_2d = row_vec_2d[:, None] * stride_x_row
++                other_base_2d = row_vec_2d[:, None] * stride_other_row
++                out_base_2d = row_vec_2d[:, None] * stride_output_row
++
++                o_2d = tl.load(other_ptr + other_base_2d + col[None, :]).to(tl.float32)
++                p_2d = g0[None, :] * o_2d
++                xv_2d = tl.load(x_ptr + x_base_2d + col[None, :]).to(tl.float32)
++                tl.store(output_ptr + out_base_2d + col[None, :], xv_2d + p_2d)
++
++                o_2d = tl.load((other_ptr + BLOCK_D) + other_base_2d + col[None, :]).to(tl.float32)
++                p_2d = g1[None, :] * o_2d
++                xv_2d = tl.load((x_ptr + BLOCK_D) + x_base_2d + col[None, :]).to(tl.float32)
++                tl.store((output_ptr + BLOCK_D) + out_base_2d + col[None, :], xv_2d + p_2d)
++
++                o_2d = tl.load((other_ptr + 2 * BLOCK_D) + other_base_2d + col[None, :]).to(tl.float32)
++                p_2d = g2[None, :] * o_2d
++                xv_2d = tl.load((x_ptr + 2 * BLOCK_D) + x_base_2d + col[None, :]).to(tl.float32)
++                tl.store((output_ptr + 2 * BLOCK_D) + out_base_2d + col[None, :], xv_2d + p_2d)
++
++                o_2d = tl.load((other_ptr + 3 * BLOCK_D) + other_base_2d + col[None, :]).to(tl.float32)
++                p_2d = g3[None, :] * o_2d
++                xv_2d = tl.load((x_ptr + 3 * BLOCK_D) + x_base_2d + col[None, :]).to(tl.float32)
++                tl.store((output_ptr + 3 * BLOCK_D) + out_base_2d + col[None, :], xv_2d + p_2d)
++
++                o_2d = tl.load((other_ptr + 4 * BLOCK_D) + other_base_2d + col[None, :]).to(tl.float32)
++                p_2d = g4[None, :] * o_2d
++                xv_2d = tl.load((x_ptr + 4 * BLOCK_D) + x_base_2d + col[None, :]).to(tl.float32)
++                tl.store((output_ptr + 4 * BLOCK_D) + out_base_2d + col[None, :], xv_2d + p_2d)
++
++                o_2d = tl.load((other_ptr + 5 * BLOCK_D) + other_base_2d + col[None, :]).to(tl.float32)
++                p_2d = g5[None, :] * o_2d
++                xv_2d = tl.load((x_ptr + 5 * BLOCK_D) + x_base_2d + col[None, :]).to(tl.float32)
++                tl.store((output_ptr + 5 * BLOCK_D) + out_base_2d + col[None, :], xv_2d + p_2d)
++
++                o_2d = tl.load((other_ptr + 6 * BLOCK_D) + other_base_2d + col[None, :]).to(tl.float32)
++                p_2d = g6[None, :] * o_2d
++                xv_2d = tl.load((x_ptr + 6 * BLOCK_D) + x_base_2d + col[None, :]).to(tl.float32)
++                tl.store((output_ptr + 6 * BLOCK_D) + out_base_2d + col[None, :], xv_2d + p_2d)
++            else:
++                for rr in range(4):
++                    row_1d = row_base + rr
++                    if USE_I64:
++                        row_off_1d = row_1d.to(tl.int64)
++                    else:
++                        row_off_1d = row_1d
++                    idx_1d = tl.load(indices_ptr + row_off_1d * stride_indices).to(tl.int32)
++                    if idx_1d != cur_idx:
++                        cur_idx = idx_1d
++                        if USE_I64:
++                            idx_off_1d = cur_idx.to(tl.int64)
++                        else:
++                            idx_off_1d = cur_idx
++                        g_ptr_1d = gate_ptr + idx_off_1d * stride_gate_row
++                        g0 = tl.load(g_ptr_1d + col).to(tl.float32)
++                        g1 = tl.load((g_ptr_1d + BLOCK_D) + col).to(tl.float32)
++                        g2 = tl.load((g_ptr_1d + 2 * BLOCK_D) + col).to(tl.float32)
++                        g3 = tl.load((g_ptr_1d + 3 * BLOCK_D) + col).to(tl.float32)
++                        g4 = tl.load((g_ptr_1d + 4 * BLOCK_D) + col).to(tl.float32)
++                        g5 = tl.load((g_ptr_1d + 5 * BLOCK_D) + col).to(tl.float32)
++                        g6 = tl.load((g_ptr_1d + 6 * BLOCK_D) + col).to(tl.float32)
++
++                    x_row_1d = x_ptr + row_off_1d * stride_x_row
++                    other_row_1d = other_ptr + row_off_1d * stride_other_row
++                    out_row_1d = output_ptr + row_off_1d * stride_output_row
++
++                    o_1d = tl.load(other_row_1d + col).to(tl.float32)
++                    p_1d = g0 * o_1d
++                    xv_1d = tl.load(x_row_1d + col).to(tl.float32)
++                    tl.store(out_row_1d + col, xv_1d + p_1d)
++
++                    o_1d = tl.load((other_row_1d + BLOCK_D) + col).to(tl.float32)
++                    p_1d = g1 * o_1d
++                    xv_1d = tl.load((x_row_1d + BLOCK_D) + col).to(tl.float32)
++                    tl.store((out_row_1d + BLOCK_D) + col, xv_1d + p_1d)
++
++                    o_1d = tl.load((other_row_1d + 2 * BLOCK_D) + col).to(tl.float32)
++                    p_1d = g2 * o_1d
++                    xv_1d = tl.load((x_row_1d + 2 * BLOCK_D) + col).to(tl.float32)
++                    tl.store((out_row_1d + 2 * BLOCK_D) + col, xv_1d + p_1d)
++
++                    o_1d = tl.load((other_row_1d + 3 * BLOCK_D) + col).to(tl.float32)
++                    p_1d = g3 * o_1d
++                    xv_1d = tl.load((x_row_1d + 3 * BLOCK_D) + col).to(tl.float32)
++                    tl.store((out_row_1d + 3 * BLOCK_D) + col, xv_1d + p_1d)
++
++                    o_1d = tl.load((other_row_1d + 4 * BLOCK_D) + col).to(tl.float32)
++                    p_1d = g4 * o_1d
++                    xv_1d = tl.load((x_row_1d + 4 * BLOCK_D) + col).to(tl.float32)
++                    tl.store((out_row_1d + 4 * BLOCK_D) + col, xv_1d + p_1d)
++
++                    o_1d = tl.load((other_row_1d + 5 * BLOCK_D) + col).to(tl.float32)
++                    p_1d = g5 * o_1d
++                    xv_1d = tl.load((x_row_1d + 5 * BLOCK_D) + col).to(tl.float32)
++                    tl.store((out_row_1d + 5 * BLOCK_D) + col, xv_1d + p_1d)
++
++                    o_1d = tl.load((other_row_1d + 6 * BLOCK_D) + col).to(tl.float32)
++                    p_1d = g6 * o_1d
++                    xv_1d = tl.load((x_row_1d + 6 * BLOCK_D) + col).to(tl.float32)
++                    tl.store((out_row_1d + 6 * BLOCK_D) + col, xv_1d + p_1d)
++
++        # Handle any rows % 4 tail cleanly on program 0 (at most 3 rows).
++        if pid == 0:
++            cur_idx_t = cur_idx
++            g0_t = g0
++            g1_t = g1
++            g2_t = g2
++            g3_t = g3
++            g4_t = g4
++            g5_t = g5
++            g6_t = g6
++            for t in range(tail_count):
++                row_t = tail_start + t
++                if USE_I64:
++                    row_off_t = row_t.to(tl.int64)
++                else:
++                    row_off_t = row_t
++                idx_t = tl.load(indices_ptr + row_off_t * stride_indices).to(tl.int32)
++                if idx_t != cur_idx_t:
++                    cur_idx_t = idx_t
++                    if USE_I64:
++                        idx_off_t = cur_idx_t.to(tl.int64)
++                    else:
++                        idx_off_t = cur_idx_t
++                    g_ptr_t = gate_ptr + idx_off_t * stride_gate_row
++                    g0_t = tl.load(g_ptr_t + col).to(tl.float32)
++                    g1_t = tl.load((g_ptr_t + BLOCK_D) + col).to(tl.float32)
++                    g2_t = tl.load((g_ptr_t + 2 * BLOCK_D) + col).to(tl.float32)
++                    g3_t = tl.load((g_ptr_t + 3 * BLOCK_D) + col).to(tl.float32)
++                    g4_t = tl.load((g_ptr_t + 4 * BLOCK_D) + col).to(tl.float32)
++                    g5_t = tl.load((g_ptr_t + 5 * BLOCK_D) + col).to(tl.float32)
++                    g6_t = tl.load((g_ptr_t + 6 * BLOCK_D) + col).to(tl.float32)
++
++                x_row_t = x_ptr + row_off_t * stride_x_row
++                other_row_t = other_ptr + row_off_t * stride_other_row
++                out_row_t = output_ptr + row_off_t * stride_output_row
++
++                o_t = tl.load(other_row_t + col).to(tl.float32)
++                p_t = g0_t * o_t
++                xv_t = tl.load(x_row_t + col).to(tl.float32)
++                tl.store(out_row_t + col, xv_t + p_t)
++
++                o_t = tl.load((other_row_t + BLOCK_D) + col).to(tl.float32)
++                p_t = g1_t * o_t
++                xv_t = tl.load((x_row_t + BLOCK_D) + col).to(tl.float32)
++                tl.store((out_row_t + BLOCK_D) + col, xv_t + p_t)
++
++                o_t = tl.load((other_row_t + 2 * BLOCK_D) + col).to(tl.float32)
++                p_t = g2_t * o_t
++                xv_t = tl.load((x_row_t + 2 * BLOCK_D) + col).to(tl.float32)
++                tl.store((out_row_t + 2 * BLOCK_D) + col, xv_t + p_t)
++
++                o_t = tl.load((other_row_t + 3 * BLOCK_D) + col).to(tl.float32)
++                p_t = g3_t * o_t
++                xv_t = tl.load((x_row_t + 3 * BLOCK_D) + col).to(tl.float32)
++                tl.store((out_row_t + 3 * BLOCK_D) + col, xv_t + p_t)
++
++                o_t = tl.load((other_row_t + 4 * BLOCK_D) + col).to(tl.float32)
++                p_t = g4_t * o_t
++                xv_t = tl.load((x_row_t + 4 * BLOCK_D) + col).to(tl.float32)
++                tl.store((out_row_t + 4 * BLOCK_D) + col, xv_t + p_t)
++
++                o_t = tl.load((other_row_t + 5 * BLOCK_D) + col).to(tl.float32)
++                p_t = g5_t * o_t
++                xv_t = tl.load((x_row_t + 5 * BLOCK_D) + col).to(tl.float32)
++                tl.store((out_row_t + 5 * BLOCK_D) + col, xv_t + p_t)
++
++                o_t = tl.load((other_row_t + 6 * BLOCK_D) + col).to(tl.float32)
++                p_t = g6_t * o_t
++                xv_t = tl.load((x_row_t + 6 * BLOCK_D) + col).to(tl.float32)
++                tl.store((out_row_t + 6 * BLOCK_D) + col, xv_t + p_t)
++    else:
++        for b in range(block_count):
++            row_base = (block_start + b) * ROWS
++            if USE_I64:
++                row_base_off = row_base.to(tl.int64)
++            else:
++                row_base_off = row_base
++            if ROWS == 4:
++                i0 = tl.load(indices_ptr + row_base_off * stride_indices).to(tl.int32)
++                i1 = tl.load(indices_ptr + (row_base_off + 1) * stride_indices).to(tl.int32)
++                i2 = tl.load(indices_ptr + (row_base_off + 2) * stride_indices).to(tl.int32)
++                i3 = tl.load(indices_ptr + (row_base_off + 3) * stride_indices).to(tl.int32)
++                same_idx = (i0 == i1) & (i0 == i2) & (i0 == i3)
++                if same_idx:
++                    if USE_I64:
++                        row_vec_g = row_base_off + r_offs.to(tl.int64)
++                        i0_off_g = i0.to(tl.int64)
++                    else:
++                        row_vec_g = row_base_off + r_offs
++                        i0_off_g = i0
++                    x_base_g = row_vec_g[:, None] * stride_x_row
++                    other_base_g = row_vec_g[:, None] * stride_other_row
++                    out_base_g = row_vec_g[:, None] * stride_output_row
++                    gate_row_g = gate_ptr + i0_off_g * stride_gate_row
++                    for c_2d in tl.static_range(num_chunks):
++                        off_g = c_2d * BLOCK_D
++                        g_2d = tl.load((gate_row_g + off_g) + col).to(tl.float32)
++                        o_2d = tl.load((other_ptr + off_g) + other_base_g + col[None, :]).to(tl.float32)
++                        p_2d = g_2d[None, :] * o_2d
++                        xv_2d = tl.load((x_ptr + off_g) + x_base_g + col[None, :]).to(tl.float32)
++                        tl.store((output_ptr + off_g) + out_base_g + col[None, :], xv_2d + p_2d)
++                else:
++                    for rr in range(ROWS):
++                        row_1d = row_base + rr
++                        if USE_I64:
++                            row_off_1d = row_1d.to(tl.int64)
++                        else:
++                            row_off_1d = row_1d
++                        idx_1d = tl.load(indices_ptr + row_off_1d * stride_indices).to(tl.int32)
++                        if USE_I64:
++                            idx_off_1d = idx_1d.to(tl.int64)
++                        else:
++                            idx_off_1d = idx_1d
++                        x_row_1d = x_ptr + row_off_1d * stride_x_row
++                        other_row_1d = other_ptr + row_off_1d * stride_other_row
++                        out_row_1d = output_ptr + row_off_1d * stride_output_row
++                        gate_row_1d = gate_ptr + idx_off_1d * stride_gate_row
++                        for c_1d in tl.static_range(num_chunks):
++                            off_1d = c_1d * BLOCK_D
++                            g_1d = tl.load((gate_row_1d + off_1d) + col).to(tl.float32)
++                            o_1d = tl.load((other_row_1d + off_1d) + col).to(tl.float32)
++                            p_1d = g_1d * o_1d
++                            xv_1d = tl.load((x_row_1d + off_1d) + col).to(tl.float32)
++                            tl.store((out_row_1d + off_1d) + col, xv_1d + p_1d)
++            else:
++                for rr in range(ROWS):
++                    row_1d = row_base + rr
++                    if USE_I64:
++                        row_off_1d = row_1d.to(tl.int64)
++                    else:
++                        row_off_1d = row_1d
++                    idx_1d = tl.load(indices_ptr + row_off_1d * stride_indices).to(tl.int32)
++                    if USE_I64:
++                        idx_off_1d = idx_1d.to(tl.int64)
++                    else:
++                        idx_off_1d = idx_1d
++                    x_row_1d = x_ptr + row_off_1d * stride_x_row
++                    other_row_1d = other_ptr + row_off_1d * stride_other_row
++                    out_row_1d = output_ptr + row_off_1d * stride_output_row
++                    gate_row_1d = gate_ptr + idx_off_1d * stride_gate_row
++                    for c in tl.static_range(num_chunks):
++                        off_1d = c * BLOCK_D
++                        g_1d = tl.load((gate_row_1d + off_1d) + col).to(tl.float32)
++                        o_1d = tl.load((other_row_1d + off_1d) + col).to(tl.float32)
++                        p_1d = g_1d * o_1d
++                        xv_1d = tl.load((x_row_1d + off_1d) + col).to(tl.float32)
++                        tl.store((out_row_1d + off_1d) + col, xv_1d + p_1d)
++
++        # Handle any rows % ROWS tail cleanly on program 0 (at most ROWS - 1 rows).
++        if pid == 0:
++            for t in range(tail_count):
++                row_t = tail_start + t
++                if USE_I64:
++                    row_off_t = row_t.to(tl.int64)
++                else:
++                    row_off_t = row_t
++                idx_t = tl.load(indices_ptr + row_off_t * stride_indices).to(tl.int32)
++                if USE_I64:
++                    idx_off_t = idx_t.to(tl.int64)
++                else:
++                    idx_off_t = idx_t
++                x_row_t = x_ptr + row_off_t * stride_x_row
++                other_row_t = other_ptr + row_off_t * stride_other_row
++                out_row_t = output_ptr + row_off_t * stride_output_row
++                gate_row_t = gate_ptr + idx_off_t * stride_gate_row
++                for c in tl.static_range(num_chunks):
++                    off_t = c * BLOCK_D
++                    g_t = tl.load((gate_row_t + off_t) + col).to(tl.float32)
++                    o_t = tl.load((other_row_t + off_t) + col).to(tl.float32)
++                    p_t = g_t * o_t
++                    xv_t = tl.load((x_row_t + off_t) + col).to(tl.float32)
++                    tl.store((out_row_t + off_t) + col, xv_t + p_t)
++
++
++@triton.jit
++def _npu_rms_norm_indexed_scale_shift_r2_cache_kernel(
++    output_ptr,
++    x_ptr,
++    weight_ptr,
++    shift_ptr,
++    scale_ptr,
++    indices_ptr,
++    rows,
++    hidden_size: tl.constexpr,
++    eps: tl.constexpr,
++    stride_output_row,
++    stride_x_row,
++    stride_shift_row,
++    stride_scale_row,
++    stride_indices,
++    half_d: tl.constexpr,
++    USE_I64: tl.constexpr = False,
++):
++    """Wave 4A ROWS=2 UB-hoisted cached-index NPU RMSNorm + indexed scale/shift.
++
++    Hoists ``weight`` and BF16 modality-cached ``scale/shift`` into UB (reloaded
++    ONLY when ``index != cur_idx``), processes 2D ``[2, half_d]`` pairs when
++    adjacent rows share the same modality index, falls back cleanly to 1-row
++    processing across modality boundaries, and handles odd ``rows`` on pid 0.
++    """
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    num_full_pairs = rows // 2
++    base_pairs = num_full_pairs // num_progs
++    rem_pairs = num_full_pairs - base_pairs * num_progs
++    pair_start = pid * base_pairs + tl.minimum(pid, rem_pairs)
++    pair_count = base_pairs + tl.where(pid < rem_pairs, 1, 0)
++
++    r_offs = tl.arange(0, 2)
++    col = tl.arange(0, half_d)
++    w0_raw = tl.load(weight_ptr + col)
++    w1_raw = tl.load((weight_ptr + half_d) + col)
++
++    # Pre-load initial modality parameters from first valid row (zero SSA/dtype issues).
++    init_row = tl.where(pair_count > 0, pair_start * 2, 0)
++    if USE_I64:
++        init_row_off = init_row.to(tl.int64)
++    else:
++        init_row_off = init_row
++    cur_idx = tl.load(indices_ptr + init_row_off * stride_indices).to(tl.int32)
++    if USE_I64:
++        init_idx_off = cur_idx.to(tl.int64)
++    else:
++        init_idx_off = cur_idx
++    sc_init_ptr = scale_ptr + init_idx_off * stride_scale_row
++    sh_init_ptr = shift_ptr + init_idx_off * stride_shift_row
++    sc0_raw = tl.load(sc_init_ptr + col)
++    sc1_raw = tl.load((sc_init_ptr + half_d) + col)
++    sh0_raw = tl.load(sh_init_ptr + col)
++    sh1_raw = tl.load((sh_init_ptr + half_d) + col)
++
++    for b in range(pair_count):
++        row_base = (pair_start + b) * 2
++        if USE_I64:
++            row_base_off = row_base.to(tl.int64)
++        else:
++            row_base_off = row_base
++        i0 = tl.load(indices_ptr + row_base_off * stride_indices).to(tl.int32)
++        i1 = tl.load(indices_ptr + (row_base_off + 1) * stride_indices).to(tl.int32)
++        if i0 == i1:
++            if i0 != cur_idx:
++                cur_idx = i0
++                if USE_I64:
++                    idx_off_2d = cur_idx.to(tl.int64)
++                else:
++                    idx_off_2d = cur_idx
++                sc_ptr_2d = scale_ptr + idx_off_2d * stride_scale_row
++                sh_ptr_2d = shift_ptr + idx_off_2d * stride_shift_row
++                sc0_raw = tl.load(sc_ptr_2d + col)
++                sc1_raw = tl.load((sc_ptr_2d + half_d) + col)
++                sh0_raw = tl.load(sh_ptr_2d + col)
++                sh1_raw = tl.load((sh_ptr_2d + half_d) + col)
++
++            if USE_I64:
++                row_vec_2d = row_base_off + r_offs.to(tl.int64)
++            else:
++                row_vec_2d = row_base_off + r_offs
++            x_base_2d = row_vec_2d[:, None] * stride_x_row
++            out_base_2d = row_vec_2d[:, None] * stride_output_row
++
++            # Pass 1, chunk 0
++            x0_2d = tl.load(x_ptr + x_base_2d + col[None, :])
++            x0_2d_f32 = x0_2d.to(tl.float32)
++            sq0_2d = tl.sum(x0_2d_f32 * x0_2d_f32, axis=1)
++
++            # Pass 1, chunk 1
++            x1_2d = tl.load((x_ptr + half_d) + x_base_2d + col[None, :])
++            x1_2d_f32 = x1_2d.to(tl.float32)
++            sq1_2d = tl.sum(x1_2d_f32 * x1_2d_f32, axis=1)
++
++            inv_rms_2d = tl.rsqrt((sq0_2d + sq1_2d) / hidden_size + eps)[:, None]
++
++            # Pass 2, chunk 1 first while x1_2d_f32 is already in UB
++            norm1_2d = x1_2d_f32 * inv_rms_2d * w1_raw.to(tl.float32)[None, :]
++            out1_2d = norm1_2d * (1.0 + sc1_raw.to(tl.float32)[None, :]) + sh1_raw.to(tl.float32)[None, :]
++            tl.store((output_ptr + half_d) + out_base_2d + col[None, :], out1_2d)
++
++            # Pass 2, chunk 0 from x0_2d already in UB (zero GM re-read)
++            norm0_2d = x0_2d.to(tl.float32) * inv_rms_2d * w0_raw.to(tl.float32)[None, :]
++            out0_2d = norm0_2d * (1.0 + sc0_raw.to(tl.float32)[None, :]) + sh0_raw.to(tl.float32)[None, :]
++            tl.store(output_ptr + out_base_2d + col[None, :], out0_2d)
++        else:
++            for rr in range(2):
++                row_1d = row_base + rr
++                if USE_I64:
++                    row_off_1d = row_1d.to(tl.int64)
++                else:
++                    row_off_1d = row_1d
++                idx_1d = tl.load(indices_ptr + row_off_1d * stride_indices).to(tl.int32)
++                if idx_1d != cur_idx:
++                    cur_idx = idx_1d
++                    if USE_I64:
++                        idx_off_1d = cur_idx.to(tl.int64)
++                    else:
++                        idx_off_1d = cur_idx
++                    sc_ptr_1d = scale_ptr + idx_off_1d * stride_scale_row
++                    sh_ptr_1d = shift_ptr + idx_off_1d * stride_shift_row
++                    sc0_raw = tl.load(sc_ptr_1d + col)
++                    sc1_raw = tl.load((sc_ptr_1d + half_d) + col)
++                    sh0_raw = tl.load(sh_ptr_1d + col)
++                    sh1_raw = tl.load((sh_ptr_1d + half_d) + col)
++
++                x_row_1d = x_ptr + row_off_1d * stride_x_row
++                out_row_1d = output_ptr + row_off_1d * stride_output_row
++
++                x0_1d = tl.load(x_row_1d + col)
++                x0_1d_f32 = x0_1d.to(tl.float32)
++                sq0_1d = tl.sum(x0_1d_f32 * x0_1d_f32, axis=0)
++
++                x1_1d = tl.load((x_row_1d + half_d) + col)
++                x1_1d_f32 = x1_1d.to(tl.float32)
++                sq1_1d = tl.sum(x1_1d_f32 * x1_1d_f32, axis=0)
++
++                inv_rms_1d = tl.rsqrt((sq0_1d + sq1_1d) / hidden_size + eps)
++
++                norm1_1d = x1_1d_f32 * inv_rms_1d * w1_raw.to(tl.float32)
++                out1_1d = norm1_1d * (1.0 + sc1_raw.to(tl.float32)) + sh1_raw.to(tl.float32)
++                tl.store((out_row_1d + half_d) + col, out1_1d)
++
++                norm0_1d = x0_1d.to(tl.float32) * inv_rms_1d * w0_raw.to(tl.float32)
++                out0_1d = norm0_1d * (1.0 + sc0_raw.to(tl.float32)) + sh0_raw.to(tl.float32)
++                tl.store(out_row_1d + col, out0_1d)
++
++    # Handle odd-row tail cleanly on program 0.
++    tail_row = num_full_pairs * 2
++    if pid == 0:
++        if tail_row < rows:
++            if USE_I64:
++                tail_row_off = tail_row.to(tl.int64)
++            else:
++                tail_row_off = tail_row
++            idx_t = tl.load(indices_ptr + tail_row_off * stride_indices).to(tl.int32)
++            sc0_t = sc0_raw
++            sc1_t = sc1_raw
++            sh0_t = sh0_raw
++            sh1_t = sh1_raw
++            if idx_t != cur_idx:
++                if USE_I64:
++                    idx_off_t = idx_t.to(tl.int64)
++                else:
++                    idx_off_t = idx_t
++                sc_ptr_t = scale_ptr + idx_off_t * stride_scale_row
++                sh_ptr_t = shift_ptr + idx_off_t * stride_shift_row
++                sc0_t = tl.load(sc_ptr_t + col)
++                sc1_t = tl.load((sc_ptr_t + half_d) + col)
++                sh0_t = tl.load(sh_ptr_t + col)
++                sh1_t = tl.load((sh_ptr_t + half_d) + col)
++
++            x_row_t = x_ptr + tail_row_off * stride_x_row
++            out_row_t = output_ptr + tail_row_off * stride_output_row
++
++            x0_t = tl.load(x_row_t + col)
++            x0_t_f32 = x0_t.to(tl.float32)
++            sq0_t = tl.sum(x0_t_f32 * x0_t_f32, axis=0)
++
++            x1_t = tl.load((x_row_t + half_d) + col)
++            x1_t_f32 = x1_t.to(tl.float32)
++            sq1_t = tl.sum(x1_t_f32 * x1_t_f32, axis=0)
++
++            inv_rms_t = tl.rsqrt((sq0_t + sq1_t) / hidden_size + eps)
++
++            norm1_t = x1_t_f32 * inv_rms_t * w1_raw.to(tl.float32)
++            out1_t = norm1_t * (1.0 + sc1_t.to(tl.float32)) + sh1_t.to(tl.float32)
++            tl.store((out_row_t + half_d) + col, out1_t)
++
++            norm0_t = x0_t.to(tl.float32) * inv_rms_t * w0_raw.to(tl.float32)
++            out0_t = norm0_t * (1.0 + sc0_t.to(tl.float32)) + sh0_t.to(tl.float32)
++            tl.store(out_row_t + col, out0_t)
++
++
++@triton.jit
++def _npu_rms_norm_indexed_scale_shift_2chunk_kernel(
++    output_ptr,
++    x_ptr,
++    weight_ptr,
++    shift_ptr,
++    scale_ptr,
++    indices_ptr,
++    rows,
++    hidden_size: tl.constexpr,
++    eps: tl.constexpr,
++    stride_output_row,
++    stride_x_row,
++    stride_shift_row,
++    stride_scale_row,
++    stride_indices,
++    half_d: tl.constexpr,
++    USE_I64: tl.constexpr = False,
++):
++    """Exact 2-chunk UB-safe NPU RMSNorm + indexed scale/shift (1-row cached-index).
++
++    Hoists ``weight`` and BF16 modality-cached ``scale/shift`` into UB once per
++    modality transition (reloaded ONLY when ``index != cur_idx``), keeps
++    ``x0_raw`` and ``x1_f32`` live across the RMS reduction so ``x`` is read
++    from GM exactly once, and preserves full FP32 RMSNorm + AdaLN math.
++    """
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    base_rows = rows // num_progs
++    rem = rows - base_rows * num_progs
++    row_start = pid * base_rows + tl.minimum(pid, rem)
++    row_count = base_rows + tl.where(pid < rem, 1, 0)
++
++    col = tl.arange(0, half_d)
++    w0_raw = tl.load(weight_ptr + col)
++    w1_raw = tl.load((weight_ptr + half_d) + col)
++
++    init_row = tl.where(row_count > 0, row_start, 0)
++    if USE_I64:
++        init_row_off = init_row.to(tl.int64)
++    else:
++        init_row_off = init_row
++    cur_idx = tl.load(indices_ptr + init_row_off * stride_indices).to(tl.int32)
++    if USE_I64:
++        init_idx_off = cur_idx.to(tl.int64)
++    else:
++        init_idx_off = cur_idx
++    sc_init_ptr = scale_ptr + init_idx_off * stride_scale_row
++    sh_init_ptr = shift_ptr + init_idx_off * stride_shift_row
++    sc0_raw = tl.load(sc_init_ptr + col)
++    sc1_raw = tl.load((sc_init_ptr + half_d) + col)
++    sh0_raw = tl.load(sh_init_ptr + col)
++    sh1_raw = tl.load((sh_init_ptr + half_d) + col)
++
++    for r in range(row_count):
++        row = row_start + r
++        if USE_I64:
++            row_off = row.to(tl.int64)
++        else:
++            row_off = row
++        index = tl.load(indices_ptr + row_off * stride_indices).to(tl.int32)
++        if index != cur_idx:
++            cur_idx = index
++            if USE_I64:
++                idx_off = cur_idx.to(tl.int64)
++            else:
++                idx_off = cur_idx
++            sc_row_ptr = scale_ptr + idx_off * stride_scale_row
++            sh_row_ptr = shift_ptr + idx_off * stride_shift_row
++            sc0_raw = tl.load(sc_row_ptr + col)
++            sc1_raw = tl.load((sc_row_ptr + half_d) + col)
++            sh0_raw = tl.load(sh_row_ptr + col)
++            sh1_raw = tl.load((sh_row_ptr + half_d) + col)
++
++        x_row_ptr = x_ptr + row_off * stride_x_row
++        out_row_ptr = output_ptr + row_off * stride_output_row
++
++        x0_raw = tl.load(x_row_ptr + col)
++        x0_f32 = x0_raw.to(tl.float32)
++        sq0 = tl.sum(x0_f32 * x0_f32, axis=0)
++
++        x1_raw = tl.load((x_row_ptr + half_d) + col)
++        x1_f32 = x1_raw.to(tl.float32)
++        sq1 = tl.sum(x1_f32 * x1_f32, axis=0)
++
++        inv_rms = tl.rsqrt((sq0 + sq1) / hidden_size + eps)
++
++        # Chunk 1 first while x1_f32 is already expanded in UB.
++        norm1 = x1_f32 * inv_rms * w1_raw.to(tl.float32)
++        out1 = norm1 * (1.0 + sc1_raw.to(tl.float32)) + sh1_raw.to(tl.float32)
++        tl.store((out_row_ptr + half_d) + col, out1)
++
++        # Chunk 0 from x0_raw already in UB (zero GM re-read).
++        norm0 = x0_raw.to(tl.float32) * inv_rms * w0_raw.to(tl.float32)
++        out0 = norm0 * (1.0 + sc0_raw.to(tl.float32)) + sh0_raw.to(tl.float32)
++        tl.store(out_row_ptr + col, out0)
++
++
++@triton.jit
++def _npu_rms_norm_indexed_scale_shift_tiled_kernel(
++    output_ptr,
++    x_ptr,
++    weight_ptr,
++    shift_ptr,
++    scale_ptr,
++    indices_ptr,
++    rows,
++    hidden_size: tl.constexpr,
++    eps: tl.constexpr,
++    stride_output_row,
++    stride_x_row,
++    stride_shift_row,
++    stride_scale_row,
++    stride_indices,
++    block_d: tl.constexpr,
++    num_chunks: tl.constexpr,
++    exact_tiling: tl.constexpr,
++):
++    """Generic multi-chunk UB-safe NPU RMSNorm + indexed scale/shift kernel."""
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    base_rows = rows // num_progs
++    rem = rows - base_rows * num_progs
++    row_start = pid * base_rows + tl.minimum(pid, rem)
++    row_count = base_rows + tl.where(pid < rem, 1, 0)
++
++    col = tl.arange(0, block_d)
++    for r in range(row_count):
++        row = row_start + r
++        row_i64 = row.to(tl.int64)
++        index = tl.load(indices_ptr + row * stride_indices).to(tl.int32)
++        x_row_ptr = x_ptr + row_i64 * stride_x_row
++        out_row_ptr = output_ptr + row_i64 * stride_output_row
++        shift_row_ptr = shift_ptr + index * stride_shift_row
++        scale_row_ptr = scale_ptr + index * stride_scale_row
++
++        sq_acc = tl.zeros((block_d,), dtype=tl.float32)
++        if exact_tiling:
++            for c in tl.static_range(num_chunks):
++                off = c * block_d
++                x_val = tl.load((x_row_ptr + off) + col).to(tl.float32)
++                sq_acc += x_val * x_val
++            inv_rms = tl.rsqrt(tl.sum(sq_acc, axis=0) / hidden_size + eps)
++            for c in tl.static_range(num_chunks):
++                off = c * block_d
++                x_val = tl.load((x_row_ptr + off) + col).to(tl.float32)
++                w_val = tl.load((weight_ptr + off) + col).to(tl.float32)
++                norm = x_val * inv_rms * w_val
++                s_val = tl.load((scale_row_ptr + off) + col).to(tl.float32)
++                norm = norm * (1.0 + s_val)
++                sh_val = tl.load((shift_row_ptr + off) + col).to(tl.float32)
++                tl.store((out_row_ptr + off) + col, norm + sh_val)
++        else:
++            for col_start in range(0, hidden_size, block_d):
++                cols = col_start + col
++                mask = cols < hidden_size
++                x_val = tl.load(x_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                sq_acc += x_val * x_val
++            inv_rms = tl.rsqrt(tl.sum(sq_acc, axis=0) / hidden_size + eps)
++            for col_start in range(0, hidden_size, block_d):
++                cols = col_start + col
++                mask = cols < hidden_size
++                x_val = tl.load(x_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                w_val = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                norm = x_val * inv_rms * w_val
++                s_val = tl.load(scale_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                norm = norm * (1.0 + s_val)
++                sh_val = tl.load(shift_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                tl.store(out_row_ptr + cols, norm + sh_val, mask=mask)
++
++
++@triton.jit
++def _npu_indexed_gate_rms_norm_scale_shift_r2_cache_kernel(
++    residual_out_ptr,
++    modulated_out_ptr,
++    residual_ptr,
++    gate_ptr,
++    branch_ptr,
++    weight_ptr,
++    shift_ptr,
++    scale_ptr,
++    indices_ptr,
++    rows,
++    hidden_size: tl.constexpr,
++    eps: tl.constexpr,
++    stride_res_out_row,
++    stride_mod_out_row,
++    stride_residual_row,
++    stride_gate_row,
++    stride_branch_row,
++    stride_shift_row,
++    stride_scale_row,
++    stride_indices,
++    half_d: tl.constexpr,
++    USE_I64: tl.constexpr = False,
++):
++    """Wave 4A ROWS=2 UB-hoisted cached-index NPU gated-residual + RMSNorm + AdaLN.
++
++    Hoists ``weight`` and BF16 modality-cached ``gate/scale/shift`` into UB
++    (reloaded ONLY when ``index != cur_idx``), processes 2D ``[2, half_d]`` pairs
++    when adjacent rows share the same modality index, falls back cleanly to
++    1-row processing across modality boundaries, and handles odd ``rows`` on pid 0.
++    """
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    num_full_pairs = rows // 2
++    base_pairs = num_full_pairs // num_progs
++    rem_pairs = num_full_pairs - base_pairs * num_progs
++    pair_start = pid * base_pairs + tl.minimum(pid, rem_pairs)
++    pair_count = base_pairs + tl.where(pid < rem_pairs, 1, 0)
++
++    r_offs = tl.arange(0, 2)
++    col = tl.arange(0, half_d)
++    w0_raw = tl.load(weight_ptr + col)
++    w1_raw = tl.load((weight_ptr + half_d) + col)
++
++    # Pre-load initial modality parameters from first valid row (zero SSA/dtype issues).
++    init_row = tl.where(pair_count > 0, pair_start * 2, 0)
++    if USE_I64:
++        init_row_off = init_row.to(tl.int64)
++    else:
++        init_row_off = init_row
++    cur_idx = tl.load(indices_ptr + init_row_off * stride_indices).to(tl.int32)
++    if USE_I64:
++        init_idx_off = cur_idx.to(tl.int64)
++    else:
++        init_idx_off = cur_idx
++    g_init_ptr = gate_ptr + init_idx_off * stride_gate_row
++    sc_init_ptr = scale_ptr + init_idx_off * stride_scale_row
++    sh_init_ptr = shift_ptr + init_idx_off * stride_shift_row
++    g0_raw = tl.load(g_init_ptr + col)
++    g1_raw = tl.load((g_init_ptr + half_d) + col)
++    sc0_raw = tl.load(sc_init_ptr + col)
++    sc1_raw = tl.load((sc_init_ptr + half_d) + col)
++    sh0_raw = tl.load(sh_init_ptr + col)
++    sh1_raw = tl.load((sh_init_ptr + half_d) + col)
++
++    for b in range(pair_count):
++        row_base = (pair_start + b) * 2
++        if USE_I64:
++            row_base_off = row_base.to(tl.int64)
++        else:
++            row_base_off = row_base
++        i0 = tl.load(indices_ptr + row_base_off * stride_indices).to(tl.int32)
++        i1 = tl.load(indices_ptr + (row_base_off + 1) * stride_indices).to(tl.int32)
++        if i0 == i1:
++            if i0 != cur_idx:
++                cur_idx = i0
++                if USE_I64:
++                    idx_off_2d = cur_idx.to(tl.int64)
++                else:
++                    idx_off_2d = cur_idx
++                g_ptr_2d = gate_ptr + idx_off_2d * stride_gate_row
++                sc_ptr_2d = scale_ptr + idx_off_2d * stride_scale_row
++                sh_ptr_2d = shift_ptr + idx_off_2d * stride_shift_row
++                g0_raw = tl.load(g_ptr_2d + col)
++                g1_raw = tl.load((g_ptr_2d + half_d) + col)
++                sc0_raw = tl.load(sc_ptr_2d + col)
++                sc1_raw = tl.load((sc_ptr_2d + half_d) + col)
++                sh0_raw = tl.load(sh_ptr_2d + col)
++                sh1_raw = tl.load((sh_ptr_2d + half_d) + col)
++
++            if USE_I64:
++                row_vec_2d = row_base_off + r_offs.to(tl.int64)
++            else:
++                row_vec_2d = row_base_off + r_offs
++            res_base_2d = row_vec_2d[:, None] * stride_residual_row
++            br_base_2d = row_vec_2d[:, None] * stride_branch_row
++            res_out_base_2d = row_vec_2d[:, None] * stride_res_out_row
++            mod_out_base_2d = row_vec_2d[:, None] * stride_mod_out_row
++
++            # Pass 1, chunk 0: gated residual -> BF16 round -> store -> FP32 sum of squares
++            g0_2d = g0_raw.to(tl.float32)[None, :]
++            b0_2d = tl.load(branch_ptr + br_base_2d + col[None, :]).to(tl.float32)
++            p0_2d = g0_2d * b0_2d
++            r0_2d = tl.load(residual_ptr + res_base_2d + col[None, :])
++            upd0_2d = (r0_2d.to(tl.float32) + p0_2d).to(r0_2d.dtype)
++            tl.store(residual_out_ptr + res_out_base_2d + col[None, :], upd0_2d)
++            upd0_2d_f32 = upd0_2d.to(tl.float32)
++            sq0_2d = tl.sum(upd0_2d_f32 * upd0_2d_f32, axis=1)
++
++            # Pass 1, chunk 1: gated residual -> BF16 round -> store -> FP32 sum of squares
++            g1_2d = g1_raw.to(tl.float32)[None, :]
++            b1_2d = tl.load((branch_ptr + half_d) + br_base_2d + col[None, :]).to(tl.float32)
++            p1_2d = g1_2d * b1_2d
++            r1_2d = tl.load((residual_ptr + half_d) + res_base_2d + col[None, :])
++            upd1_2d = (r1_2d.to(tl.float32) + p1_2d).to(r1_2d.dtype)
++            tl.store((residual_out_ptr + half_d) + res_out_base_2d + col[None, :], upd1_2d)
++            upd1_2d_f32 = upd1_2d.to(tl.float32)
++            sq1_2d = tl.sum(upd1_2d_f32 * upd1_2d_f32, axis=1)
++
++            inv_rms_2d = tl.rsqrt((sq0_2d + sq1_2d) / hidden_size + eps)[:, None]
++
++            # Pass 2, chunk 1 first while upd1_2d_f32 is already in UB
++            norm1_2d = upd1_2d_f32 * inv_rms_2d * w1_raw.to(tl.float32)[None, :]
++            out1_2d = norm1_2d * (1.0 + sc1_raw.to(tl.float32)[None, :]) + sh1_raw.to(tl.float32)[None, :]
++            tl.store((modulated_out_ptr + half_d) + mod_out_base_2d + col[None, :], out1_2d)
++
++            # Pass 2, chunk 0 from upd0_2d already in UB (zero GM re-read)
++            norm0_2d = upd0_2d.to(tl.float32) * inv_rms_2d * w0_raw.to(tl.float32)[None, :]
++            out0_2d = norm0_2d * (1.0 + sc0_raw.to(tl.float32)[None, :]) + sh0_raw.to(tl.float32)[None, :]
++            tl.store(modulated_out_ptr + mod_out_base_2d + col[None, :], out0_2d)
++        else:
++            for rr in range(2):
++                row_1d = row_base + rr
++                if USE_I64:
++                    row_off_1d = row_1d.to(tl.int64)
++                else:
++                    row_off_1d = row_1d
++                idx_1d = tl.load(indices_ptr + row_off_1d * stride_indices).to(tl.int32)
++                if idx_1d != cur_idx:
++                    cur_idx = idx_1d
++                    if USE_I64:
++                        idx_off_1d = cur_idx.to(tl.int64)
++                    else:
++                        idx_off_1d = cur_idx
++                    g_ptr_1d = gate_ptr + idx_off_1d * stride_gate_row
++                    sc_ptr_1d = scale_ptr + idx_off_1d * stride_scale_row
++                    sh_ptr_1d = shift_ptr + idx_off_1d * stride_shift_row
++                    g0_raw = tl.load(g_ptr_1d + col)
++                    g1_raw = tl.load((g_ptr_1d + half_d) + col)
++                    sc0_raw = tl.load(sc_ptr_1d + col)
++                    sc1_raw = tl.load((sc_ptr_1d + half_d) + col)
++                    sh0_raw = tl.load(sh_ptr_1d + col)
++                    sh1_raw = tl.load((sh_ptr_1d + half_d) + col)
++
++                res_row_1d = residual_ptr + row_off_1d * stride_residual_row
++                br_row_1d = branch_ptr + row_off_1d * stride_branch_row
++                res_out_row_1d = residual_out_ptr + row_off_1d * stride_res_out_row
++                mod_out_row_1d = modulated_out_ptr + row_off_1d * stride_mod_out_row
++
++                b0_1d = tl.load(br_row_1d + col).to(tl.float32)
++                p0_1d = g0_raw.to(tl.float32) * b0_1d
++                r0_1d = tl.load(res_row_1d + col)
++                upd0_1d = (r0_1d.to(tl.float32) + p0_1d).to(r0_1d.dtype)
++                tl.store(res_out_row_1d + col, upd0_1d)
++                upd0_1d_f32 = upd0_1d.to(tl.float32)
++                sq0_1d = tl.sum(upd0_1d_f32 * upd0_1d_f32, axis=0)
++
++                b1_1d = tl.load((br_row_1d + half_d) + col).to(tl.float32)
++                p1_1d = g1_raw.to(tl.float32) * b1_1d
++                r1_1d = tl.load((res_row_1d + half_d) + col)
++                upd1_1d = (r1_1d.to(tl.float32) + p1_1d).to(r1_1d.dtype)
++                tl.store((res_out_row_1d + half_d) + col, upd1_1d)
++                upd1_1d_f32 = upd1_1d.to(tl.float32)
++                sq1_1d = tl.sum(upd1_1d_f32 * upd1_1d_f32, axis=0)
++
++                inv_rms_1d = tl.rsqrt((sq0_1d + sq1_1d) / hidden_size + eps)
++
++                norm1_1d = upd1_1d_f32 * inv_rms_1d * w1_raw.to(tl.float32)
++                out1_1d = norm1_1d * (1.0 + sc1_raw.to(tl.float32)) + sh1_raw.to(tl.float32)
++                tl.store((mod_out_row_1d + half_d) + col, out1_1d)
++
++                norm0_1d = upd0_1d.to(tl.float32) * inv_rms_1d * w0_raw.to(tl.float32)
++                out0_1d = norm0_1d * (1.0 + sc0_raw.to(tl.float32)) + sh0_raw.to(tl.float32)
++                tl.store(mod_out_row_1d + col, out0_1d)
++
++    # Handle odd-row tail cleanly on program 0.
++    tail_row = num_full_pairs * 2
++    if pid == 0:
++        if tail_row < rows:
++            if USE_I64:
++                tail_row_off = tail_row.to(tl.int64)
++            else:
++                tail_row_off = tail_row
++            idx_t = tl.load(indices_ptr + tail_row_off * stride_indices).to(tl.int32)
++            g0_t = g0_raw
++            g1_t = g1_raw
++            sc0_t = sc0_raw
++            sc1_t = sc1_raw
++            sh0_t = sh0_raw
++            sh1_t = sh1_raw
++            if idx_t != cur_idx:
++                if USE_I64:
++                    idx_off_t = idx_t.to(tl.int64)
++                else:
++                    idx_off_t = idx_t
++                g_ptr_t = gate_ptr + idx_off_t * stride_gate_row
++                sc_ptr_t = scale_ptr + idx_off_t * stride_scale_row
++                sh_ptr_t = shift_ptr + idx_off_t * stride_shift_row
++                g0_t = tl.load(g_ptr_t + col)
++                g1_t = tl.load((g_ptr_t + half_d) + col)
++                sc0_t = tl.load(sc_ptr_t + col)
++                sc1_t = tl.load((sc_ptr_t + half_d) + col)
++                sh0_t = tl.load(sh_ptr_t + col)
++                sh1_t = tl.load((sh_ptr_t + half_d) + col)
++
++            res_row_t = residual_ptr + tail_row_off * stride_residual_row
++            br_row_t = branch_ptr + tail_row_off * stride_branch_row
++            res_out_row_t = residual_out_ptr + tail_row_off * stride_res_out_row
++            mod_out_row_t = modulated_out_ptr + tail_row_off * stride_mod_out_row
++
++            b0_t = tl.load(br_row_t + col).to(tl.float32)
++            p0_t = g0_t.to(tl.float32) * b0_t
++            r0_t = tl.load(res_row_t + col)
++            upd0_t = (r0_t.to(tl.float32) + p0_t).to(r0_t.dtype)
++            tl.store(res_out_row_t + col, upd0_t)
++            upd0_t_f32 = upd0_t.to(tl.float32)
++            sq0_t = tl.sum(upd0_t_f32 * upd0_t_f32, axis=0)
++
++            b1_t = tl.load((br_row_t + half_d) + col).to(tl.float32)
++            p1_t = g1_t.to(tl.float32) * b1_t
++            r1_t = tl.load((res_row_t + half_d) + col)
++            upd1_t = (r1_t.to(tl.float32) + p1_t).to(r1_t.dtype)
++            tl.store((res_out_row_t + half_d) + col, upd1_t)
++            upd1_t_f32 = upd1_t.to(tl.float32)
++            sq1_t = tl.sum(upd1_t_f32 * upd1_t_f32, axis=0)
++
++            inv_rms_t = tl.rsqrt((sq0_t + sq1_t) / hidden_size + eps)
++
++            norm1_t = upd1_t_f32 * inv_rms_t * w1_raw.to(tl.float32)
++            out1_t = norm1_t * (1.0 + sc1_t.to(tl.float32)) + sh1_t.to(tl.float32)
++            tl.store((mod_out_row_t + half_d) + col, out1_t)
++
++            norm0_t = upd0_t.to(tl.float32) * inv_rms_t * w0_raw.to(tl.float32)
++            out0_t = norm0_t * (1.0 + sc0_t.to(tl.float32)) + sh0_t.to(tl.float32)
++            tl.store(mod_out_row_t + col, out0_t)
++
++
++@triton.jit
++def _npu_indexed_gate_rms_norm_scale_shift_2chunk_kernel(
++    residual_out_ptr,
++    modulated_out_ptr,
++    residual_ptr,
++    gate_ptr,
++    branch_ptr,
++    weight_ptr,
++    shift_ptr,
++    scale_ptr,
++    indices_ptr,
++    rows,
++    hidden_size: tl.constexpr,
++    eps: tl.constexpr,
++    stride_res_out_row,
++    stride_mod_out_row,
++    stride_residual_row,
++    stride_gate_row,
++    stride_branch_row,
++    stride_shift_row,
++    stride_scale_row,
++    stride_indices,
++    half_d: tl.constexpr,
++    USE_I64: tl.constexpr = False,
++):
++    """Exact 2-chunk UB-safe NPU gated-residual + RMSNorm + AdaLN (1-row cached-index).
++
++    Keeps ``upd0_raw`` and ``upd1_f32`` in UB between Pass 1 and Pass 2 to avoid
++    both GM re-read and MTE3->MTE2 stalls, hoists ``weight`` and BF16 modality-
++    cached ``gate/scale/shift`` outside the row loop (reloaded ONLY on modality
++    transitions), and matches the exact BF16 residual rounding + FP32 math.
++    """
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    base_rows = rows // num_progs
++    rem = rows - base_rows * num_progs
++    row_start = pid * base_rows + tl.minimum(pid, rem)
++    row_count = base_rows + tl.where(pid < rem, 1, 0)
++
++    col = tl.arange(0, half_d)
++    w0_raw = tl.load(weight_ptr + col)
++    w1_raw = tl.load((weight_ptr + half_d) + col)
++
++    init_row = tl.where(row_count > 0, row_start, 0)
++    if USE_I64:
++        init_row_off = init_row.to(tl.int64)
++    else:
++        init_row_off = init_row
++    cur_idx = tl.load(indices_ptr + init_row_off * stride_indices).to(tl.int32)
++    if USE_I64:
++        init_idx_off = cur_idx.to(tl.int64)
++    else:
++        init_idx_off = cur_idx
++    g_init_ptr = gate_ptr + init_idx_off * stride_gate_row
++    sc_init_ptr = scale_ptr + init_idx_off * stride_scale_row
++    sh_init_ptr = shift_ptr + init_idx_off * stride_shift_row
++    g0_raw = tl.load(g_init_ptr + col)
++    g1_raw = tl.load((g_init_ptr + half_d) + col)
++    sc0_raw = tl.load(sc_init_ptr + col)
++    sc1_raw = tl.load((sc_init_ptr + half_d) + col)
++    sh0_raw = tl.load(sh_init_ptr + col)
++    sh1_raw = tl.load((sh_init_ptr + half_d) + col)
++
++    for r in range(row_count):
++        row = row_start + r
++        if USE_I64:
++            row_off = row.to(tl.int64)
++        else:
++            row_off = row
++        index = tl.load(indices_ptr + row_off * stride_indices).to(tl.int32)
++        if index != cur_idx:
++            cur_idx = index
++            if USE_I64:
++                idx_off = cur_idx.to(tl.int64)
++            else:
++                idx_off = cur_idx
++            g_row_ptr = gate_ptr + idx_off * stride_gate_row
++            sc_row_ptr = scale_ptr + idx_off * stride_scale_row
++            sh_row_ptr = shift_ptr + idx_off * stride_shift_row
++            g0_raw = tl.load(g_row_ptr + col)
++            g1_raw = tl.load((g_row_ptr + half_d) + col)
++            sc0_raw = tl.load(sc_row_ptr + col)
++            sc1_raw = tl.load((sc_row_ptr + half_d) + col)
++            sh0_raw = tl.load(sh_row_ptr + col)
++            sh1_raw = tl.load((sh_row_ptr + half_d) + col)
++
++        res_row_ptr = residual_ptr + row_off * stride_residual_row
++        br_row_ptr = branch_ptr + row_off * stride_branch_row
++        res_out_row_ptr = residual_out_ptr + row_off * stride_res_out_row
++        mod_out_row_ptr = modulated_out_ptr + row_off * stride_mod_out_row
++
++        # Pass 1, chunk 0: gated residual -> BF16 round -> store -> FP32 sum of squares
++        b0 = tl.load(br_row_ptr + col).to(tl.float32)
++        p0 = g0_raw.to(tl.float32) * b0
++        r0_raw = tl.load(res_row_ptr + col)
++        upd0_raw = (r0_raw.to(tl.float32) + p0).to(r0_raw.dtype)
++        tl.store(res_out_row_ptr + col, upd0_raw)
++        upd0_f32 = upd0_raw.to(tl.float32)
++        sq0 = tl.sum(upd0_f32 * upd0_f32, axis=0)
++
++        # Pass 1, chunk 1: gated residual -> BF16 round -> store -> FP32 sum of squares
++        b1 = tl.load((br_row_ptr + half_d) + col).to(tl.float32)
++        p1 = g1_raw.to(tl.float32) * b1
++        r1_raw = tl.load((res_row_ptr + half_d) + col)
++        upd1_raw = (r1_raw.to(tl.float32) + p1).to(r1_raw.dtype)
++        tl.store((res_out_row_ptr + half_d) + col, upd1_raw)
++        upd1_f32 = upd1_raw.to(tl.float32)
++        sq1 = tl.sum(upd1_f32 * upd1_f32, axis=0)
++
++        inv_rms = tl.rsqrt((sq0 + sq1) / hidden_size + eps)
++
++        # Pass 2, chunk 1 first while upd1_f32 is already in UB
++        norm1 = upd1_f32 * inv_rms * w1_raw.to(tl.float32)
++        out1 = norm1 * (1.0 + sc1_raw.to(tl.float32)) + sh1_raw.to(tl.float32)
++        tl.store((mod_out_row_ptr + half_d) + col, out1)
++
++        # Pass 2, chunk 0 from upd0_raw already in UB (zero GM re-read)
++        norm0 = upd0_raw.to(tl.float32) * inv_rms * w0_raw.to(tl.float32)
++        out0 = norm0 * (1.0 + sc0_raw.to(tl.float32)) + sh0_raw.to(tl.float32)
++        tl.store(mod_out_row_ptr + col, out0)
++
++
++@triton.jit
++def _npu_indexed_gate_rms_norm_scale_shift_tiled_kernel(
++    residual_out_ptr,
++    modulated_out_ptr,
++    residual_ptr,
++    gate_ptr,
++    branch_ptr,
++    weight_ptr,
++    shift_ptr,
++    scale_ptr,
++    indices_ptr,
++    rows,
++    hidden_size: tl.constexpr,
++    eps: tl.constexpr,
++    stride_res_out_row,
++    stride_mod_out_row,
++    stride_residual_row,
++    stride_gate_row,
++    stride_branch_row,
++    stride_shift_row,
++    stride_scale_row,
++    stride_indices,
++    block_d: tl.constexpr,
++    num_chunks: tl.constexpr,
++    exact_tiling: tl.constexpr,
++):
++    """Generic multi-chunk UB-safe NPU gated-residual + RMSNorm + AdaLN kernel."""
++    pid = tl.program_id(0)
++    num_progs = tl.num_programs(0)
++    base_rows = rows // num_progs
++    rem = rows - base_rows * num_progs
++    row_start = pid * base_rows + tl.minimum(pid, rem)
++    row_count = base_rows + tl.where(pid < rem, 1, 0)
++
++    col = tl.arange(0, block_d)
++    for r in range(row_count):
++        row = row_start + r
++        row_i64 = row.to(tl.int64)
++        index = tl.load(indices_ptr + row * stride_indices).to(tl.int32)
++        res_row_ptr = residual_ptr + row_i64 * stride_residual_row
++        br_row_ptr = branch_ptr + row_i64 * stride_branch_row
++        res_out_row_ptr = residual_out_ptr + row_i64 * stride_res_out_row
++        mod_out_row_ptr = modulated_out_ptr + row_i64 * stride_mod_out_row
++        gate_row_ptr = gate_ptr + index * stride_gate_row
++        shift_row_ptr = shift_ptr + index * stride_shift_row
++        scale_row_ptr = scale_ptr + index * stride_scale_row
++
++        sq_acc = tl.zeros((block_d,), dtype=tl.float32)
++        if exact_tiling:
++            for c in tl.static_range(num_chunks):
++                off = c * block_d
++                g = tl.load((gate_row_ptr + off) + col).to(tl.float32)
++                b = tl.load((br_row_ptr + off) + col).to(tl.float32)
++                prod = g * b
++                res_raw = tl.load((res_row_ptr + off) + col)
++                upd_raw = (res_raw.to(tl.float32) + prod).to(res_raw.dtype)
++                tl.store((res_out_row_ptr + off) + col, upd_raw)
++                upd_f32 = upd_raw.to(tl.float32)
++                sq_acc += upd_f32 * upd_f32
++            inv_rms = tl.rsqrt(tl.sum(sq_acc, axis=0) / hidden_size + eps)
++            for c in tl.static_range(num_chunks):
++                off = c * block_d
++                g = tl.load((gate_row_ptr + off) + col).to(tl.float32)
++                b = tl.load((br_row_ptr + off) + col).to(tl.float32)
++                prod = g * b
++                res_raw = tl.load((res_row_ptr + off) + col)
++                upd_f32 = (res_raw.to(tl.float32) + prod).to(res_raw.dtype).to(tl.float32)
++                w = tl.load((weight_ptr + off) + col).to(tl.float32)
++                norm = upd_f32 * inv_rms * w
++                sc = tl.load((scale_row_ptr + off) + col).to(tl.float32)
++                norm = norm * (1.0 + sc)
++                sh = tl.load((shift_row_ptr + off) + col).to(tl.float32)
++                tl.store((mod_out_row_ptr + off) + col, norm + sh)
++        else:
++            for col_start in range(0, hidden_size, block_d):
++                cols = col_start + col
++                mask = cols < hidden_size
++                g = tl.load(gate_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                b = tl.load(br_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                prod = g * b
++                res_raw = tl.load(res_row_ptr + cols, mask=mask, other=0.0)
++                upd_raw = (res_raw.to(tl.float32) + prod).to(res_raw.dtype)
++                tl.store(res_out_row_ptr + cols, upd_raw, mask=mask)
++                upd_f32 = upd_raw.to(tl.float32)
++                sq_acc += upd_f32 * upd_f32
++            inv_rms = tl.rsqrt(tl.sum(sq_acc, axis=0) / hidden_size + eps)
++            for col_start in range(0, hidden_size, block_d):
++                cols = col_start + col
++                mask = cols < hidden_size
++                g = tl.load(gate_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                b = tl.load(br_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                prod = g * b
++                res_raw = tl.load(res_row_ptr + cols, mask=mask, other=0.0)
++                upd_f32 = (res_raw.to(tl.float32) + prod).to(res_raw.dtype).to(tl.float32)
++                w = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                norm = upd_f32 * inv_rms * w
++                sc = tl.load(scale_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                norm = norm * (1.0 + sc)
++                sh = tl.load(shift_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++                tl.store(mod_out_row_ptr + cols, norm + sh, mask=mask)
++
++
+ def indexed_scale_shift_(
+     x: torch.Tensor,
+     shift: torch.Tensor,
+@@ -186,6 +1710,27 @@ def indexed_scale_shift_(
+     rows, hidden_size = x.shape
+     if rows == 0:
+         return x
++    if _npu_fast_modulation_elementwise_enabled(x.device.type, x, shift, scale):
++        _, block_d, exact_tiling = _select_npu_modulation_tile(hidden_size, prefer_two_chunk=False)
++        num_chunks = hidden_size // block_d if exact_tiling else 1
++        _npu_indexed_scale_shift_kernel[_npu_persistent_grid(rows)](
++            x,
++            x,
++            shift,
++            scale,
++            indices,
++            rows,
++            hidden_size=hidden_size,
++            stride_output_row=x.stride(0),
++            stride_x_row=x.stride(0),
++            stride_shift_row=shift.stride(0),
++            stride_scale_row=scale.stride(0),
++            stride_indices=indices.stride(0),
++            block_d=block_d,
++            num_chunks=num_chunks,
++            exact_tiling=exact_tiling,
++        )
++        return x
+     _launch_row_chunks(
+         _indexed_scale_shift_kernel,
+         rows,
+@@ -215,8 +1760,83 @@ def indexed_gate(
+     """Return ``x + gate[indices] * other`` without indexed temporaries."""
+     if x.is_cpu:
+         return (x + gate.index_select(0, indices) * other).to(x.dtype)
+-    output = torch.empty_like(x)
+     rows, hidden_size = x.shape
++    if (
++        x.device.type == "npu"
++        and os.environ.get("H3_NPU_FAST_MOD_CCE", "0") == "1"
++        and x.dtype == torch.bfloat16
++        and gate.dtype == torch.bfloat16
++        and other.dtype == torch.bfloat16
++        and indices.dtype in (torch.int32, torch.int64)
++        and hidden_size > 0
++        and hidden_size <= 5376
++        and (hidden_size % 64) == 0
++        and x.is_contiguous()
++        and gate.is_contiguous()
++        and other.is_contiguous()
++        and indices.is_contiguous()
++    ):
++        output = torch.empty(x.shape, dtype=x.dtype, device=x.device)
++        if rows == 0:
++            return output
++        try:
++            from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_mod import run_h3_fast_indexed_gate
++
++            if run_h3_fast_indexed_gate(x, gate, other, indices, output):
++                return output
++        except Exception:
++            pass
++    if _npu_fast_gate_rows_tiled_enabled(x.device.type, rows, hidden_size, x, gate, other):
++        output = torch.empty(x.shape, dtype=x.dtype, device=x.device)
++        grid = _npu_persistent_grid_blocks(rows, _NPU_GATE_ROWS_TILE)
++        use_i64 = _needs_i64_offsets(
++            rows,
++            (output.stride(0), x.stride(0), other.stride(0), indices.stride(0)),
++            (gate.shape[0] * abs(gate.stride(0)),),
++        )
++        _npu_indexed_gate_rows_tiled_kernel[grid](
++            output,
++            x,
++            gate,
++            other,
++            indices,
++            rows,
++            stride_output_row=output.stride(0),
++            stride_x_row=x.stride(0),
++            stride_gate_row=gate.stride(0),
++            stride_other_row=other.stride(0),
++            stride_indices=indices.stride(0),
++            ROWS=_NPU_GATE_ROWS_TILE,
++            BLOCK_D=_NPU_GATE_BLOCK_D,
++            num_chunks=hidden_size // _NPU_GATE_BLOCK_D,
++            USE_I64=use_i64,
++        )
++        return output
++    if _npu_fast_modulation_elementwise_enabled(x.device.type, x, gate, other):
++        output = torch.empty(x.shape, dtype=x.dtype, device=x.device)
++        if rows == 0:
++            return output
++        _, block_d, exact_tiling = _select_npu_modulation_tile(hidden_size, prefer_two_chunk=False)
++        num_chunks = hidden_size // block_d if exact_tiling else 1
++        _npu_indexed_gate_kernel[_npu_persistent_grid(rows)](
++            output,
++            x,
++            gate,
++            other,
++            indices,
++            rows,
++            hidden_size=hidden_size,
++            stride_output_row=output.stride(0),
++            stride_x_row=x.stride(0),
++            stride_gate_row=gate.stride(0),
++            stride_other_row=other.stride(0),
++            stride_indices=indices.stride(0),
++            block_d=block_d,
++            num_chunks=num_chunks,
++            exact_tiling=exact_tiling,
++        )
++        return output
++    output = torch.empty_like(x)
+     if rows == 0:
+         return output
+     _launch_row_chunks(
+@@ -247,6 +1867,8 @@ def rms_norm_indexed_scale_shift(
+     scale: torch.Tensor,
+     indices: torch.Tensor,
+     eps: float,
++    *,
++    out: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Fuse RMSNorm with an indexed affine transform."""
+     if x.is_cpu:
+@@ -256,8 +1878,119 @@ def rms_norm_indexed_scale_shift(
+         normalized = normalized * torch.rsqrt(variance + eps)
+         normalized = (weight.float() * normalized).to(input_dtype)
+         return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(input_dtype)
+-    output = torch.empty_like(x)
+     rows, hidden_size = x.shape
++    reusable_out = (
++        out
++        if (
++            out is not None
++            and out.shape == x.shape
++            and out.dtype == x.dtype
++            and out.device == x.device
++            and out.is_contiguous()
++        )
++        else None
++    )
++    if (
++        x.device.type == "npu"
++        and os.environ.get("H3_NPU_FAST_MOD_CCE", "0") == "1"
++        and x.dtype == torch.bfloat16
++        and weight.dtype == torch.bfloat16
++        and shift.dtype == torch.bfloat16
++        and scale.dtype == torch.bfloat16
++        and indices.dtype in (torch.int32, torch.int64)
++        and hidden_size > 0
++        and hidden_size <= 5376
++        and (hidden_size % 64) == 0
++        and x.is_contiguous()
++        and weight.is_contiguous()
++        and shift.is_contiguous()
++        and scale.is_contiguous()
++        and indices.is_contiguous()
++    ):
++        output = reusable_out if reusable_out is not None else torch.empty(x.shape, dtype=x.dtype, device=x.device)
++        if rows == 0:
++            return output
++        try:
++            from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_mod import run_h3_fast_rms_norm_scale_shift
++
++            if run_h3_fast_rms_norm_scale_shift(x, weight, shift, scale, indices, output, eps=float(eps)):
++                return output
++        except Exception:
++            pass
++    if _npu_fast_modulation_enabled(x.device.type, x, weight, shift, scale):
++        output = reusable_out if reusable_out is not None else torch.empty(x.shape, dtype=x.dtype, device=x.device)
++        if rows:
++            mode, block_d, exact_tiling = _select_npu_modulation_tile(hidden_size, prefer_two_chunk=True)
++            if mode == "two_chunk":
++                use_i64 = _needs_i64_offsets(
++                    rows,
++                    (output.stride(0), x.stride(0), indices.stride(0)),
++                    (shift.shape[0] * abs(shift.stride(0)), scale.shape[0] * abs(scale.stride(0))),
++                )
++                if _npu_mod_hoist_rows2_enabled():
++                    grid = _npu_persistent_grid_blocks(rows, _NPU_MOD_R2_ROWS_TILE)
++                    _npu_rms_norm_indexed_scale_shift_r2_cache_kernel[grid](
++                        output,
++                        x,
++                        weight,
++                        shift,
++                        scale,
++                        indices,
++                        rows,
++                        hidden_size=hidden_size,
++                        eps=eps,
++                        stride_output_row=output.stride(0),
++                        stride_x_row=x.stride(0),
++                        stride_shift_row=shift.stride(0),
++                        stride_scale_row=scale.stride(0),
++                        stride_indices=indices.stride(0),
++                        half_d=block_d,
++                        USE_I64=use_i64,
++                    )
++                else:
++                    grid = _npu_persistent_grid(rows)
++                    _npu_rms_norm_indexed_scale_shift_2chunk_kernel[grid](
++                        output,
++                        x,
++                        weight,
++                        shift,
++                        scale,
++                        indices,
++                        rows,
++                        hidden_size=hidden_size,
++                        eps=eps,
++                        stride_output_row=output.stride(0),
++                        stride_x_row=x.stride(0),
++                        stride_shift_row=shift.stride(0),
++                        stride_scale_row=scale.stride(0),
++                        stride_indices=indices.stride(0),
++                        half_d=block_d,
++                        USE_I64=use_i64,
++                    )
++            else:
++                grid = _npu_persistent_grid(rows)
++                num_chunks = hidden_size // block_d if exact_tiling else 1
++                _npu_rms_norm_indexed_scale_shift_tiled_kernel[grid](
++                    output,
++                    x,
++                    weight,
++                    shift,
++                    scale,
++                    indices,
++                    rows,
++                    hidden_size=hidden_size,
++                    eps=eps,
++                    stride_output_row=output.stride(0),
++                    stride_x_row=x.stride(0),
++                    stride_shift_row=shift.stride(0),
++                    stride_scale_row=scale.stride(0),
++                    stride_indices=indices.stride(0),
++                    block_d=block_d,
++                    num_chunks=num_chunks,
++                    exact_tiling=exact_tiling,
++                )
++        return output
++    output = torch.empty_like(x)
+     if rows:
+         _launch_row_chunks(
+             _rms_norm_indexed_scale_shift_kernel,
+@@ -290,6 +2023,9 @@ def indexed_gate_rms_norm_scale_shift(
+     scale: torch.Tensor,
+     indices: torch.Tensor,
+     eps: float,
++    *,
++    modulated_out_buf: torch.Tensor | None = None,
++    residual_out_buf: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Fuse gated residual, the following RMSNorm, and AdaLN affine."""
+     if residual.is_cpu:
+@@ -303,9 +2039,195 @@ def indexed_gate_rms_norm_scale_shift(
+             input_dtype
+         )
+         return residual_out, modulated_out
++    rows, hidden_size = residual.shape
++    reusable_mod_out = (
++        modulated_out_buf
++        if (
++            modulated_out_buf is not None
++            and modulated_out_buf.shape == residual.shape
++            and modulated_out_buf.dtype == residual.dtype
++            and modulated_out_buf.device == residual.device
++            and modulated_out_buf.is_contiguous()
++        )
++        else None
++    )
++    reusable_res_out = (
++        residual_out_buf
++        if (
++            residual_out_buf is not None
++            and residual_out_buf.shape == residual.shape
++            and residual_out_buf.dtype == residual.dtype
++            and residual_out_buf.device == residual.device
++            and residual_out_buf.is_contiguous()
++        )
++        else None
++    )
++    if (
++        residual.device.type == "npu"
++        and os.environ.get("H3_NPU_FAST_MOD_CCE", "0") == "1"
++        and residual.dtype == torch.bfloat16
++        and gate.dtype == torch.bfloat16
++        and branch.dtype == torch.bfloat16
++        and weight.dtype == torch.bfloat16
++        and shift.dtype == torch.bfloat16
++        and scale.dtype == torch.bfloat16
++        and indices.dtype in (torch.int32, torch.int64)
++        and hidden_size > 0
++        and hidden_size <= 5376
++        and (hidden_size % 64) == 0
++        and residual.is_contiguous()
++        and gate.is_contiguous()
++        and branch.is_contiguous()
++        and weight.is_contiguous()
++        and shift.is_contiguous()
++        and scale.is_contiguous()
++        and indices.is_contiguous()
++    ):
++        # h3_fast_mod.cpp processes strictly disjoint per-AIV row ranges and completes
++        # each row's MTE2 load before MTE3 store, so in-place residual_out is residual
++        # is 100% race-free.
++        residual_out = (
++            reusable_res_out
++            if reusable_res_out is not None
++            else torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
++        )
++        modulated_out = (
++            reusable_mod_out
++            if reusable_mod_out is not None
++            else torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
++        )
++        if rows == 0:
++            return residual_out, modulated_out
++        try:
++            from vllm_omni.diffusion.models.minimax_h3.npu.h3_fast_mod import run_h3_fast_gate_rms_norm_scale_shift
++
++            if run_h3_fast_gate_rms_norm_scale_shift(
++                residual,
++                gate,
++                branch,
++                weight,
++                shift,
++                scale,
++                indices,
++                residual_out,
++                modulated_out,
++                eps=float(eps),
++            ):
++                return residual_out, modulated_out
++        except Exception:
++            pass
++    if _npu_fast_modulation_enabled(residual.device.type, residual, gate, branch, weight, shift, scale):
++        residual_out = (
++            reusable_res_out
++            if (reusable_res_out is not None and reusable_res_out.data_ptr() != residual.data_ptr())
++            else torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
++        )
++        modulated_out = (
++            reusable_mod_out
++            if reusable_mod_out is not None
++            else torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
++        )
++        if rows:
++            mode, block_d, exact_tiling = _select_npu_modulation_tile(hidden_size, prefer_two_chunk=True)
++            if mode == "two_chunk":
++                use_i64 = _needs_i64_offsets(
++                    rows,
++                    (
++                        residual_out.stride(0),
++                        modulated_out.stride(0),
++                        residual.stride(0),
++                        branch.stride(0),
++                        indices.stride(0),
++                    ),
++                    (
++                        gate.shape[0] * abs(gate.stride(0)),
++                        shift.shape[0] * abs(shift.stride(0)),
++                        scale.shape[0] * abs(scale.stride(0)),
++                    ),
++                )
++                if _npu_mod_hoist_rows2_enabled():
++                    grid = _npu_persistent_grid_blocks(rows, _NPU_MOD_R2_ROWS_TILE)
++                    _npu_indexed_gate_rms_norm_scale_shift_r2_cache_kernel[grid](
++                        residual_out,
++                        modulated_out,
++                        residual,
++                        gate,
++                        branch,
++                        weight,
++                        shift,
++                        scale,
++                        indices,
++                        rows,
++                        hidden_size=hidden_size,
++                        eps=eps,
++                        stride_res_out_row=residual_out.stride(0),
++                        stride_mod_out_row=modulated_out.stride(0),
++                        stride_residual_row=residual.stride(0),
++                        stride_gate_row=gate.stride(0),
++                        stride_branch_row=branch.stride(0),
++                        stride_shift_row=shift.stride(0),
++                        stride_scale_row=scale.stride(0),
++                        stride_indices=indices.stride(0),
++                        half_d=block_d,
++                        USE_I64=use_i64,
++                    )
++                else:
++                    grid = _npu_persistent_grid(rows)
++                    _npu_indexed_gate_rms_norm_scale_shift_2chunk_kernel[grid](
++                        residual_out,
++                        modulated_out,
++                        residual,
++                        gate,
++                        branch,
++                        weight,
++                        shift,
++                        scale,
++                        indices,
++                        rows,
++                        hidden_size=hidden_size,
++                        eps=eps,
++                        stride_res_out_row=residual_out.stride(0),
++                        stride_mod_out_row=modulated_out.stride(0),
++                        stride_residual_row=residual.stride(0),
++                        stride_gate_row=gate.stride(0),
++                        stride_branch_row=branch.stride(0),
++                        stride_shift_row=shift.stride(0),
++                        stride_scale_row=scale.stride(0),
++                        stride_indices=indices.stride(0),
++                        half_d=block_d,
++                        USE_I64=use_i64,
++                    )
++            else:
++                grid = _npu_persistent_grid(rows)
++                num_chunks = hidden_size // block_d if exact_tiling else 1
++                _npu_indexed_gate_rms_norm_scale_shift_tiled_kernel[grid](
++                    residual_out,
++                    modulated_out,
++                    residual,
++                    gate,
++                    branch,
++                    weight,
++                    shift,
++                    scale,
++                    indices,
++                    rows,
++                    hidden_size=hidden_size,
++                    eps=eps,
++                    stride_res_out_row=residual_out.stride(0),
++                    stride_mod_out_row=modulated_out.stride(0),
++                    stride_residual_row=residual.stride(0),
++                    stride_gate_row=gate.stride(0),
++                    stride_branch_row=branch.stride(0),
++                    stride_shift_row=shift.stride(0),
++                    stride_scale_row=scale.stride(0),
++                    stride_indices=indices.stride(0),
++                    block_d=block_d,
++                    num_chunks=num_chunks,
++                    exact_tiling=exact_tiling,
++                )
++        return residual_out, modulated_out
+     residual_out = torch.empty_like(residual)
+     modulated_out = torch.empty_like(residual)
+-    rows, hidden_size = residual.shape
+     if rows:
+         _launch_row_chunks(
+             _indexed_gate_rms_norm_scale_shift_kernel,

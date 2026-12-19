@@ -1,0 +1,26 @@
+[
+  {
+    "version": "Single-tile",
+    "seconds": 341.10906521600003,
+    "score": 43.148489,
+    "clip_mean": 0.3952754735946655
+  },
+  {
+    "version": "B8",
+    "seconds": 297.71041228800004,
+    "score": 50.381598,
+    "clip_mean": 0.3946432530879974
+  },
+  {
+    "version": "Wave15A",
+    "seconds": 200.906317824,
+    "score": 66.515614,
+    "clip_mean": 0.394866606593132
+  },
+  {
+    "version": "Wave15C",
+    "seconds": 203.97428736,
+    "score": 66.004285,
+    "clip_mean": 0.394866606593132
+  }
+]

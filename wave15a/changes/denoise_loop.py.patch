@@ -1,0 +1,163 @@
+diff --git a/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py b/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
+index a71a42ab90e76d1e51325a559d329a927dba80df..fce76201eb76e160e35f4963de74a327b434d402 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
++++ b/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
+@@ -9,6 +9,9 @@ rows stay pinned to their noised step-0 anchors.
+ 
+ from __future__ import annotations
+ 
++import inspect
++import os
++import sys
+ from collections.abc import Callable
+ from contextlib import AbstractContextManager, nullcontext
+ from typing import Any
+@@ -39,6 +42,25 @@ MINIMAX_H3_VIDEO_ROW_WIDTH = 96
+ MINIMAX_H3_AUDIO_ROW_WIDTH = 32
+ 
+ 
++def _model_supports_forward_kwarg(model: Any, name: str) -> bool:
++    """Return True if ``model.forward`` explicitly accepts keyword ``name``."""
++    forward = getattr(model, "forward", None)
++    if callable(forward):
++        try:
++            sig = inspect.signature(forward)
++        except (TypeError, ValueError):
++            sig = None
++        if sig is not None and name in sig.parameters:
++            return True
++    supported = getattr(model, "_FORWARD_SUPPORTED_KWARGS", None)
++    if supported is None:
++        mod = sys.modules.get(type(model).__module__)
++        supported = getattr(mod, "_FORWARD_SUPPORTED_KWARGS", None) if mod is not None else None
++    if supported is not None:
++        return name in supported
++    return False
++
++
+ def minimax_h3_publish_denoise_progress(
+     step: int | None, sigma_video: float | None, total_steps: int | None = None
+ ) -> None:
+@@ -98,6 +120,8 @@ class MiniMaxH3DenoiseBranch:
+         self.audio_pos_dev = self.audio_pos.to(device)
+         self.update_mask_dev = self.update_mask.to(device)
+         self.audio_update_mask_dev = self.audio_update_mask.to(device)
++        self._all_uniform_timestep: bool = bool(self.update_mask.all()) and int(self.audio_pos.numel()) == 0
++        self._zero_inverse_indices = torch.zeros(seq_len, dtype=torch.long, device=device)
+         self.x_base = torch.zeros(1, seq_len, MINIMAX_H3_VIDEO_ROW_WIDTH, dtype=torch.float32, device=device)
+         self.audio_x_base = torch.zeros(1, seq_len, MINIMAX_H3_AUDIO_ROW_WIDTH, dtype=torch.float32, device=device)
+         self.text_pos_dev = packed["text_pos"].view(-1).to(torch.long).to(device)
+@@ -179,6 +203,52 @@ class MiniMaxH3DenoiseBranch:
+             seq_len=self.seq_len,
+         )
+ 
++    def prepare_text_condition(self, model: Any) -> None:
++        """Precompute ``condition_proj`` + ``token_refiner`` once per request.
++
++        Gated on ``H3_NPU_SINGLE_REFINER=1``. Stores the refined text tensor in
++        this branch's ``static_kwargs`` so every denoise step of the same
++        request reuses it (never cached across requests).
++        """
++        if os.environ.get("H3_NPU_SINGLE_REFINER", "0") != "1":
++            return
++        encode_fn = getattr(model, "encode_text_condition", None)
++        if not callable(encode_fn) or not _model_supports_forward_kwarg(model, "precomputed_text_embed"):
++            return
++        refiner_psp = self.static_kwargs["refiner_packed_seq_params"]
++        packed_psp = self.static_kwargs["packed_seq_params"]
++        try:
++            params = inspect.signature(encode_fn).parameters
++        except (TypeError, ValueError):
++            params = {}
++        call_kwargs: dict[str, Any] = {}
++        first_arg_passed = False
++        for key in ("text_embeddings_selected", "prompt_embeds", "text_embeddings", "hidden"):
++            if key in params:
++                call_kwargs[key] = self.text_embeddings_dev
++                first_arg_passed = True
++                break
++        if "refiner_packed_seq_params" in params:
++            call_kwargs["refiner_packed_seq_params"] = refiner_psp
++        if "refiner_cu_seqlens" in params:
++            call_kwargs["refiner_cu_seqlens"] = refiner_psp["cu_seqlens_q"]
++        elif "cu_seqlens" in params:
++            call_kwargs["cu_seqlens"] = refiner_psp["cu_seqlens_q"]
++        if "refiner_max_seqlen" in params:
++            call_kwargs["refiner_max_seqlen"] = int(refiner_psp["max_seqlen_q"])
++        elif "max_seqlen" in params:
++            call_kwargs["max_seqlen"] = int(refiner_psp["max_seqlen_q"])
++        if "num_requests" in params:
++            call_kwargs["num_requests"] = int(packed_psp.get("num_requests", 1))
++        if "device" in params:
++            call_kwargs["device"] = self.device
++        if first_arg_passed:
++            precomputed = encode_fn(**call_kwargs)
++        else:
++            precomputed = encode_fn(self.text_embeddings_dev, **call_kwargs)
++        if precomputed is not None:
++            self.static_kwargs["precomputed_text_embed"] = precomputed
++
+     def forward_kwargs(
+         self,
+         *,
+@@ -195,17 +265,27 @@ class MiniMaxH3DenoiseBranch:
+         x[0].index_copy_(0, self.img_pos_dev, video_rows)
+         audio_x = self.audio_x_base.clone()
+         audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
+-        timesteps = torch.empty(self.seq_len, dtype=torch.float32, device=self.device)
+-        self.fill_timesteps(
+-            timesteps,
+-            t_video=t_video,
+-            t_audio=t_audio,
+-            imgvid_cond_timestep=imgvid_cond_timestep,
+-            audio_ref_cond_timestep=audio_ref_cond_timestep,
+-            video_target_timesteps=video_target_timesteps,
+-            audio_target_timesteps=audio_target_timesteps,
++        fast_uniform_t = (
++            (os.environ.get("H3_NPU_SINGLE_REFINER", "0") == "1" or os.environ.get("H3_NPU_ENCODER_FAST", "0") == "1")
++            and self._all_uniform_timestep
++            and video_target_timesteps is None
++            and audio_target_timesteps is None
+         )
+-        unique_timesteps, inverse_indices = torch.unique(timesteps, sorted=True, return_inverse=True)
++        if fast_uniform_t:
++            unique_timesteps = torch.tensor([float(t_video)], dtype=torch.float32, device=self.device)
++            inverse_indices = self._zero_inverse_indices
++        else:
++            timesteps = torch.empty(self.seq_len, dtype=torch.float32, device=self.device)
++            self.fill_timesteps(
++                timesteps,
++                t_video=t_video,
++                t_audio=t_audio,
++                imgvid_cond_timestep=imgvid_cond_timestep,
++                audio_ref_cond_timestep=audio_ref_cond_timestep,
++                video_target_timesteps=video_target_timesteps,
++                audio_target_timesteps=audio_target_timesteps,
++            )
++            unique_timesteps, inverse_indices = torch.unique(timesteps, sorted=True, return_inverse=True)
+         return {
+             **self.static_kwargs,
+             "x": x,
+@@ -351,6 +431,8 @@ def minimax_h3_denoise_loop(
+     # Ascend-specific performance optimization and must not alter that path.
+     if current_omni_platform.is_npu():
+         positive.prepare_rope_table(model)
++        positive.prepare_text_condition(model)
++    supports_timestep_scalar = _model_supports_forward_kwarg(model, "timestep_scalar")
+     video_rows, audio_rows, cond_anchor, audio_anchor = minimax_h3_prepare_denoise_rows(
+         positive=positive,
+         initial_video_rows=initial_video_rows,
+@@ -434,6 +516,13 @@ def minimax_h3_denoise_loop(
+                 )
+                 if getattr(getattr(model, "arch", None), "pdd_steps", None) is not None:
+                     fk["pdd_step"] = step
++                if (
++                    supports_timestep_scalar
++                    and positive._all_uniform_timestep
++                    and video_target_timesteps is None
++                    and audio_target_timesteps is None
++                ):
++                    fk["timestep_scalar"] = float(t_v)
+                 with torch.inference_mode():
+                     v_video, v_audio = model(**fk)
+                 if reference_kv_state is not None:

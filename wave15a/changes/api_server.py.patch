@@ -1,0 +1,192 @@
+diff --git a/vllm_omni/entrypoints/openai/api_server.py b/vllm_omni/entrypoints/openai/api_server.py
+index 23f8d77dda86f8c1a821e153618a293135b440da..9ace6404d5bc61d1f73ea7436bc4f3c95f8bb773 100644
+--- a/vllm_omni/entrypoints/openai/api_server.py
++++ b/vllm_omni/entrypoints/openai/api_server.py
+@@ -132,7 +132,9 @@ from vllm_omni.entrypoints.openai.errors import (
+ )
+ from vllm_omni.entrypoints.openai.image_api_utils import (
+     SUPPORTED_LAYERED_RESOLUTIONS,
++    can_encode_png_uncompressed,
+     encode_image_base64_with_compression,
++    encode_png_uncompressed_b64_bytes,
+     parse_size,
+     validate_layered_layers,
+ )
+@@ -2226,6 +2228,118 @@ def _image_json_response(response: Any) -> Any:
+     return Response(content=orjson.dumps(response.model_dump(mode="json")), media_type="application/json")
+ 
+ 
++def _fast_png_json_enabled() -> bool:
++    return os.environ.get("H3_NPU_FAST_PNG_JSON", "0") == "1"
++
++
++def _can_use_fast_png_json(
++    images: list[Any],
++    *,
++    response_format: Any,
++    output_format: str,
++    output_compression: int,
++) -> bool:
++    if not _fast_png_json_enabled():
++        return False
++    if response_format not in (ResponseFormat.B64_JSON, "b64_json"):
++        return False
++    if output_format != "png":
++        return False
++    if max(0, min(9, 9 - int(output_compression) // 11)) != 0:
++        return False
++    return all(can_encode_png_uncompressed(img) for img in images)
++
++
++def _fast_png_size_str(images: list[Any], fallback: str | None) -> str | None:
++    size = _generated_size_str(images, None)
++    if size is not None:
++        return size
++    if images:
++        first = images[0]
++        shape = getattr(first, "shape", None)
++        if shape is not None and len(shape) >= 2:
++            return f"{int(shape[1])}x{int(shape[0])}"
++    return fallback
++
++
++def _build_fast_png_json_bytes(
++    *,
++    images: list[Any],
++    created: int,
++    output_format: str,
++    size: str | None,
++    cot_output: str | None,
++    metrics: dict[str, Any] | None,
++) -> bytes:
++    """Assemble UTF-8 JSON bytes matching ``ImageGenerationResponse.model_dump(mode='json')``.
++
++    Encodes each image directly to uncompressed PNG base64 ``bytes`` and splices
++    them into the JSON payload without UTF-8 ``str`` decoding, Pydantic 67 MB
++    validation, or ``orjson.dumps`` scanning of the base64 payload.
++    """
++    parts: list[bytes] = [f'{{"created":{int(created)},"data":['.encode("ascii")]
++    for idx, image in enumerate(images):
++        if idx:
++            parts.append(b",")
++        b64_bytes = encode_png_uncompressed_b64_bytes(image)
++        parts.append(b'{"b64_json":"')
++        parts.append(b64_bytes)
++        parts.append(b'","url":null,"revised_prompt":null}')
++    tail_meta = {
++        "output_format": output_format,
++        "size": size,
++        "cot_output": cot_output,
++        "metrics": metrics,
++    }
++    try:
++        import orjson
++
++        tail_json = orjson.dumps(tail_meta)
++    except ImportError:
++        tail_json = json.dumps(tail_meta, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
++    parts.append(b"],")
++    parts.append(tail_json[1:])
++    return b"".join(parts)
++
++
++async def _maybe_fast_png_json_response(
++    *,
++    images: list[Any],
++    response_format: Any,
++    output_format: str,
++    output_compression: int,
++    fallback_size: str | None,
++    stage_durations: Any,
++    peak_memory_mb: Any,
++    response_metrics: Any = None,
++    cot_output: str | None = None,
++) -> Response | None:
++    if not _can_use_fast_png_json(
++        images,
++        response_format=response_format,
++        output_format=output_format,
++        output_compression=output_compression,
++    ):
++        return None
++    created = int(time.time())
++    size = _fast_png_size_str(images, fallback_size)
++    metrics = _build_image_response_metrics(
++        response_metrics=response_metrics,
++        stage_durations=stage_durations,
++        peak_memory_mb=peak_memory_mb,
++    )
++    payload = await asyncio.to_thread(
++        _build_fast_png_json_bytes,
++        images=images,
++        created=created,
++        output_format=output_format,
++        size=size,
++        cot_output=cot_output,
++        metrics=metrics,
++    )
++    return Response(content=payload, media_type="application/json")
++
++
+ def _build_image_generation_response(
+     *,
+     images: list[Image.Image],
+@@ -2377,6 +2491,18 @@ async def generate_images(
+                     content=generation_result.model_dump(),
+                 )
+             flat_images, stage_durations, peak_memory_mb, _, response_metrics = generation_result
++            fast_response = await _maybe_fast_png_json_response(
++                images=flat_images,
++                response_format=request.response_format,
++                output_format=_choose_output_format(request.output_format or "png", None),
++                output_compression=request.output_compression,
++                fallback_size=request.size,
++                stage_durations=stage_durations,
++                peak_memory_mb=peak_memory_mb,
++                response_metrics=response_metrics,
++            )
++            if fast_response is not None:
++                return fast_response
+             return _build_image_generation_response(
+                 images=flat_images,
+                 request=request,
+@@ -2479,6 +2605,18 @@ async def generate_images(
+         stage_durations = getattr(result, "stage_durations", None)
+         peak_memory_mb = getattr(result, "peak_memory_mb", None)
+         response_metrics = getattr(result, "metrics", None) if request.return_stage_metrics else None
++        fast_response = await _maybe_fast_png_json_response(
++            images=images,
++            response_format=request.response_format,
++            output_format=_choose_output_format(request.output_format or "png", None),
++            output_compression=request.output_compression,
++            fallback_size=request.size,
++            stage_durations=stage_durations,
++            peak_memory_mb=peak_memory_mb,
++            response_metrics=response_metrics,
++        )
++        if fast_response is not None:
++            return fast_response
+         return _image_json_response(
+             _build_image_generation_response(
+                 images=images,
+@@ -2834,6 +2972,20 @@ async def edit_images(
+             images = []
+         logger.debug(f"Successfully generated {len(images)} image(s)")
+ 
++        fast_response = await _maybe_fast_png_json_response(
++            images=images,
++            response_format=response_format,
++            output_format=output_format,
++            output_compression=output_compression,
++            fallback_size=size_str,
++            stage_durations=stage_durations,
++            peak_memory_mb=peak_memory_mb,
++            response_metrics=response_metrics,
++            cot_output=cot_output,
++        )
++        if fast_response is not None:
++            return fast_response
++
+         # Encode images to base64
+         image_data = [
+             ImageData(

@@ -1,0 +1,21 @@
+---
+const { angle = 0 } = Astro.props;
+---
+
+<svg
+  style={"transform:rotate(" + angle + "deg)"}
+  role="presentation"
+  aria-hidden="true"
+  width="17"
+  height="17"
+  fill="none"
+  viewBox="0 0 20 20"
+>
+  <path
+    stroke="currentColor"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    stroke-width="1.8"
+    d="M3 10h14m-6-6 6 6-6 6"
+  />
+</svg>

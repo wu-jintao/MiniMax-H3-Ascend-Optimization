@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.patch -text
+*.png binary
+*.webp binary
+*.jpg binary
+*.woff2 binary
+*.csv -text

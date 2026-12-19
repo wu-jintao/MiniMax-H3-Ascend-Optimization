@@ -1,0 +1,29 @@
+diff --git a/vllm_omni/diffusion/sched/request_scheduler.py b/vllm_omni/diffusion/sched/request_scheduler.py
+index b29da1ecfaefae19b0f7123235dcbcfc6650ff61..157a30236ecec9c5971276e25e1557b1a6118dc0 100644
+--- a/vllm_omni/diffusion/sched/request_scheduler.py
++++ b/vllm_omni/diffusion/sched/request_scheduler.py
+@@ -3,6 +3,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from dataclasses import fields
+ from typing import TYPE_CHECKING
+ 
+@@ -105,7 +106,15 @@ class RequestScheduler(BaseScheduler):
+             return _AdmissionWaitDecision(should_wait=False)
+ 
+         max_wait_s = max_wait_ms / 1000.0
+-        stable_window_s = min(0.3, max_wait_s / 2.0) if dp_concurrent else min(0.05, max_wait_s / 5.0)
++        default_stable_s = min(0.3, max_wait_s / 2.0) if dp_concurrent else min(0.05, max_wait_s / 5.0)
++        raw_stable_ms = os.environ.get("H3_NPU_BATCH_STABLE_WINDOW_MS", "").strip()
++        if raw_stable_ms:
++            try:
++                stable_window_s = min(max_wait_s, max(0.005, float(raw_stable_ms) / 1000.0))
++            except ValueError:
++                stable_window_s = default_stable_s
++        else:
++            stable_window_s = default_stable_s
+         return _AdmissionWaitDecision(
+             should_wait=True,
+             deadline=now + max_wait_s,

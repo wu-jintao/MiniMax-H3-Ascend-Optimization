@@ -1,0 +1,128 @@
+---
+import { base, repo, owner, translate, pr } from "../lib";
+import Hero from "../components/Hero.astro";
+import Results from "../components/Results.astro";
+import Kernels from "../components/Kernels.astro";
+import Decode from "../components/Decode.astro";
+import Arrow from "../components/Arrow.astro";
+import "@fontsource-variable/space-grotesk";
+import "@fontsource-variable/manrope";
+import "@fontsource/ibm-plex-mono/latin-500.css";
+import "../style.css";
+export function getStaticPaths() {
+  return [{ params: { lang: undefined } }, { params: { lang: "zh" } }];
+}
+const zh = Astro.params.lang === "zh";
+const t = translate(zh);
+const title = t("MiniMax-H3 on Ascend A3 · 4K inference", "MiniMax-H3 昇腾 A3 双芯 4K 推理优化");
+const description = t(
+  "Explore eight Ascend C kernels, measured TP2 overlap and a separate 4K VAE assembly improvement for vLLM-Omni.",
+  "八个 Ascend C 算子，双芯计算通信重叠实测，以及独立提交给 vLLM-Omni 的 4K VAE 拼接优化。",
+);
+const url = (suffix: string) => new URL(base + suffix, Astro.site).href;
+const command = "git clone " + repo + ".git\ncd MiniMax-H3-Ascend-Optimization\npython3 tools/verify.py";
+---
+
+<!doctype html>
+<html lang={zh ? "zh-CN" : "en"}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={url(zh ? "zh/" : "")} />
+    <link rel="alternate" hreflang="zh-CN" href={url("zh/")} />
+    <link rel="alternate" hreflang="en" href={url("")} />
+    <link rel="icon" type="image/svg+xml" href={base + "favicon.svg"} />
+    <meta name="theme-color" content="#061d2c" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={url(zh ? "zh/" : "")} />
+    <meta property="og:image" content={url("share.png")} />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta property="og:image:alt" content={title} />
+    <meta name="twitter:card" content="summary_large_image" />
+  </head>
+  <body>
+    <a class="skip" href="#results">
+      {t("Skip to results", "跳转到成绩")}
+    </a>
+    <Hero zh={zh} />
+    <main>
+      <Results zh={zh} />
+      <Kernels zh={zh} />
+      <Decode zh={zh} />
+      <div class="dark">
+        <section class="chapter wrap" id="reproduce">
+          <div class="kicker">
+            <span>04</span>
+            {t("Reproduce", "复现")}
+          </div>
+          <div class="two">
+            <div>
+              <h2>{t("Check the numbers locally", "在本地复算数据")}</h2>
+              <p>
+                {t(
+                  "Python and Git are enough to check the source files, compare timing records and recalculate medians. Running the model requires a provisioned Ascend environment and separately licensed weights.",
+                  "使用 Python 和 Git 即可检查源文件、复核计时并重算中位数。运行模型另需昇腾环境与按许可获取的权重。",
+                )}
+              </p>
+              <a class="inline" href={repo + "/blob/main/guide/" + t("RUNNING.md", "RUNNING.zh-CN.md")}>
+                {t("A3 setup guide", "A3 运行指南")} <Arrow angle={-45} />
+              </a>
+            </div>
+            <div class="terminal">
+              <div>
+                <span class="mono">TERMINAL</span>
+                <button
+                  id="copy"
+                  type="button"
+                  data-done={t("Copied", "已复制")}
+                  data-fail={t("Select text to copy", "请选中文字复制")}
+                  aria-live="polite"
+                >
+                  {t("Copy commands", "复制命令")}
+                </button>
+              </div>
+              <pre><code id="command">{command}</code></pre>
+            </div>
+          </div>
+        </section>
+        <footer class="wrap">
+          <div>
+            <b>MiniMax-H3 / Ascend</b>
+            <span>{t("Team implementation with Thebearcoding", "团队实现 · 与 Thebearcoding 协作")}</span>
+          </div>
+          <div>
+            <a href={owner}>
+              wu-jintao <Arrow angle={-45} />
+            </a>
+            <a href={repo}>
+              {t("Source", "源码")} <Arrow angle={-45} />
+            </a>
+            <a href={pr}>
+              PR #12464 <Arrow angle={-45} />
+            </a>
+          </div>
+        </footer>
+      </div>
+    </main>
+    <script>
+      const copy = document.querySelector<HTMLButtonElement>("#copy")!;
+      const label = copy.textContent;
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(document.getElementById("command")!.textContent!);
+          copy.textContent = copy.dataset.done!;
+        } catch {
+          copy.textContent = copy.dataset.fail!;
+        }
+        window.setTimeout(() => {
+          copy.textContent = label;
+        }, 2200);
+      });
+    </script>
+  </body>
+</html>

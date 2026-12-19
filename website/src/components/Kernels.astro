@@ -1,0 +1,160 @@
+---
+import { repo, translate } from "../lib";
+import Arrow from "./Arrow.astro";
+import data from "../../../benchmarks/summary.json";
+const { zh } = Astro.props;
+const t = translate(zh);
+const options = [
+  [
+    "out_proj",
+    t("Output projection", "输出投影"),
+    t("Reduce rows as the product lands", "在写回乘积时归约分片"),
+    t(
+      "A separate reduce-scatter reads the local matrix product again. The fused path hands the projection to MatmulReduceScatter and keeps only the rows owned by each rank.",
+      "串行路径先写出本地矩阵乘结果，再读回来做归约分片。融合路径使用 MatmulReduceScatter，每个秩只接收自己负责的行。",
+    ),
+    "changes/minimax_h3_blocks.py.patch",
+    "MatmulReduceScatter",
+  ],
+  [
+    "qkv",
+    t("QKV projection", "QKV 投影"),
+    t("Start with local rows", "先计算本地行"),
+    t(
+      "Each die starts a slice of the projection while AllGather brings in remote rows. The kernel then normalizes Q and K, applies partial RoPE and writes head-major tensors.",
+      "每颗芯片在 AllGather 收取远端行时，先用本地行计算一部分投影。融合算子随后对 Q、K 做归一化和部分维度旋转编码，写出按注意力头排列的张量。",
+    ),
+    "kernels/h3_fused_qkv_rope_bnsd.cpp",
+    "AllGather  +  QKV",
+  ],
+  [
+    "fc1",
+    "FC1 + SwiGLU",
+    t("Consume both halves together", "让门控和上投影一起计算"),
+    t(
+      "While the second half of the sequence arrives, a local matrix product feeds SwiGLU. The fused operation can use gate and up values without a full intermediate round trip.",
+      "在接收另一半序列时，本地矩阵乘把门控与上投影结果送入 SwiGLU，减少大张量的中间写回与重读。",
+    ),
+    "kernels/h3_fused_fc1_swiglu.cpp",
+    "AllGather  +  FC1",
+  ],
+  [
+    "fc2",
+    "FC2",
+    t("Return to sequence shards", "回到序列分片"),
+    t(
+      "The down projection contracts the feed-forward width. Fusing the reduction distributes the resulting rows directly to their owners before the next block.",
+      "下投影将前馈层输出映射回模型宽度，融合归约直接把每份结果送回负责对应行的芯片，供下一层使用。",
+    ),
+    "changes/minimax_h3_blocks.py.patch",
+    "MatmulReduceScatter",
+  ],
+] as const;
+---
+
+<div class="soft">
+  <section id="kernels" class="chapter wrap">
+    <div class="kicker">
+      <span>02</span>
+      {t("Kernel experiments", "算子实验")}
+    </div>
+    <div class="section-head">
+      <h2>{t("Where communication costs time", "通信开销在哪里？")}</h2>
+      <p>
+        {t(
+          "Four isolated measurements at 16,512 rows. Choose an operation to compare the serial control with the path used by the team.",
+          "固定 16,512 行输入，分别测量四段操作。选择一个算子，对比串行实现与团队使用的计算通信重叠或融合实现。",
+        )}
+      </p>
+    </div>
+    <div class="kernel-grid">
+      <div class="picker" role="group" aria-label={t("Operation", "选择操作")}>
+        {options.map(([k, label], i) => (
+          <button
+            data-op={k}
+            type="button"
+            aria-controls={"op-" + k}
+            aria-pressed={i === 0 ? "true" : "false"}
+          >
+            <span>{label}</span>
+            <em>−{data.tp2[k].reduction_pct.toFixed(2)}%</em>
+            <Arrow />
+          </button>
+        ))}
+      </div>
+      <div class="panels" aria-live="polite">
+        {options.map(([k, label, title, desc, file, operation], i) => {
+          const stat = data.tp2[k];
+          return (
+            <article id={"op-" + k} class="op-panel" hidden={i !== 0}>
+              <div class="mono">{operation}</div>
+              <h3>{title}</h3>
+              <p>{desc}</p>
+              <div class="bars">
+                {[
+                  [t("Serial", "串行"), stat.serial_ms],
+                  [t("Wave15A", "优化后"), stat.overlapped_ms],
+                ].map(([key, value], j) => (
+                  <div>
+                    <span>{key}</span>
+                    <div class="meter">
+                      <i
+                        class:list={{ fused: j === 1 }}
+                        style={"width:" + (Number(value) / stat.serial_ms) * 100 + "%"}
+                      ></i>
+                    </div>
+                    <strong>{Number(value).toFixed(4)} ms</strong>
+                  </div>
+                ))}
+              </div>
+              <div class="footline">
+                <span>
+                  {stat.slots_per_path} {t("slots per path", "组 / 路径")} · 4{" "}
+                  {t("calls per slot", "次 / 组")}
+                </span>
+                <a href={repo + "/blob/main/wave15a/" + file}>
+                  {t("View code", "阅读源码")}
+                  <Arrow angle={-45} />
+                </a>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    </div>
+    <div class="fine">
+      <p>
+        {t(
+          "Each slot reports the slower of two ranks. Bars show medians in milliseconds. The four tests run independently, so their savings cannot be added to predict an image time.",
+          "每组取两秩中较慢的耗时，再对所有组取中位数。四组实验相互独立，无法把降时相加来预测整图耗时。",
+        )}
+      </p>
+      <a class="inline" href={repo + "/blob/main/benchmarks/tp2.csv"}>
+        {t("All 240 slots", "全部 240 组记录")} <Arrow angle={-45} />
+      </a>
+    </div>
+    <div class="source-grid">
+      <b>{t("More from the kernel library", "更多算子")}</b>
+      <a href={repo + "/blob/main/wave15a/kernels/h3_fast_fa.cpp"}>
+        {t("Dense attention", "稠密注意力")} <Arrow angle={-45} />
+      </a>
+      <a href={repo + "/blob/main/wave15a/kernels/h3_fast_mod.cpp"}>
+        {t("Modulation", "调制与归一化")} <Arrow angle={-45} />
+      </a>
+      <a href={repo + "/tree/main/wave15a/kernels"}>
+        {t("All 8 kernels", "全部 8 个算子")} <Arrow angle={-45} />
+      </a>
+    </div>
+  </section>
+</div>
+<script>
+  const choices = document.querySelectorAll<HTMLButtonElement>("[data-op]");
+  choices.forEach((b) =>
+    b.addEventListener("click", () => {
+      choices.forEach((x) => x.setAttribute("aria-pressed", String(b === x)));
+      document
+        .querySelectorAll<HTMLElement>(".op-panel")
+        .forEach((x) => (x.hidden = x.id !== b.getAttribute("aria-controls")));
+    }),
+  );
+</script>

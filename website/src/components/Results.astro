@@ -1,0 +1,65 @@
+---
+import { repo, contest, translate } from "../lib";
+import Arrow from "./Arrow.astro";
+import runs from "../../../benchmarks/contest.json";
+const { zh } = Astro.props;
+const t = translate(zh);
+const top = Math.max(...runs.map((r) => r.seconds));
+const notes = [
+  t("One tile per decoder call", "每次只解码一块"),
+  t("Eight tiles per decoder call", "每次解码八块"),
+  t("Custom kernels and TP2 overlap", "自定义算子与双芯并行"),
+  t("Revised data movement and splits", "调整搬运和分列策略"),
+];
+---
+
+<section id="results" class="chapter wrap">
+  <div class="kicker">
+    <span>01</span>
+    {t("Team results", "团队成绩")}
+  </div>
+  <div class="two">
+    <div>
+      <h2>{t("What changed across four entries?", "四次提交，耗时如何变化？")}</h2>
+      <p>
+        {t(
+          "Each entry generated 15 images at 4096 × 4096 with six denoising steps. T15 measures the whole timed batch after warm-up. We kept the same official weights.",
+          "每次正式评测都使用官方权重，完成 6 步去噪，输出 15 张 4096 × 4096 的图片。T15 记录预热后整批请求的总耗时。",
+        )}
+      </p>
+      <p>
+        {t(
+          "Wave15A was our fastest submission. The next version shaved 0.53 s off a development run but took 3.07 s longer in the official evaluation. We publish the faster measured release.",
+          "Wave15A 取得了我们最好的正式成绩。下一版在开发测试中省下 0.53 秒，正式评测却多用 3.07 秒。因此，这里公开 Wave15A。",
+        )}
+      </p>
+      <a class="inline" href={contest}>
+        {t("Competition rules", "赛事说明")} <Arrow angle={-45} />
+      </a>
+    </div>
+    <figure class="run-chart">
+      <figcaption>
+        <strong>{t("Time for 15 images", "生成 15 张图的总耗时")}</strong>
+        <span class="mono">{t("SECONDS  ↓", "秒  ↓")}</span>
+      </figcaption>
+      {runs.map((r, i) => (
+        <div class:list={["entry", { won: r.version === "Wave15A" }]}>
+          <div class="entry-label">
+            <b>{i === 0 ? t("Single-tile", "逐块解码") : r.version}</b>
+            <span>{notes[i]}</span>
+            <strong>{r.seconds.toFixed(3)}</strong>
+          </div>
+          <div class="track" aria-hidden="true">
+            <i style={"width:" + (r.seconds / top) * 100 + "%"}></i>
+          </div>
+        </div>
+      ))}
+      <div class="footline">
+        <span>{t("One official run per version", "各版一次正式结果")}</span>
+        <a href={repo + "/blob/main/benchmarks/contest.json"}>
+          JSON <Arrow angle={-45} />
+        </a>
+      </div>
+    </figure>
+  </div>
+</section>

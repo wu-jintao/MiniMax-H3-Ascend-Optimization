@@ -1,0 +1,27 @@
+{
+  "name": "h3-ascend-field-notes",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "art": "node scripts/art.mjs"
+  },
+  "devDependencies": {
+    "@fontsource-variable/manrope": "5.3.2",
+    "@fontsource-variable/space-grotesk": "5.3.1",
+    "@fontsource/ibm-plex-mono": "5.3.2",
+    "@fontsource/space-grotesk": "5.3.1",
+    "@resvg/resvg-js": "2.6.2",
+    "astro": "7.5.2",
+    "satori": "0.67.1",
+    "sharp": "0.35.6"
+  },
+  "overrides": {
+    "css-what": "8.1.0"
+  }
+}

@@ -1,0 +1,317 @@
+{
+  "upstream": "eb8b991ff692c3c304472044ef18772c65bc7eee",
+  "files": [
+    {
+      "target": "vllm_omni/diffusion/attention/backends/flash_attn.py",
+      "source": "changes/flash_attn.py.patch",
+      "source_sha256": "8e2a46b3a6b05b8006c643e47cf731e76d30f40bad6de1005a9844f550aa0073",
+      "base_sha256": "6000bfeab1bb9c104eba3bdc700b5e29a09e713d2dbc809d754517793c472600",
+      "result_sha256": "55e30777622a745ca679efe495b076db31583ebd6d094b49d8fca6b49041b0af",
+      "wave15a_sha256": "55e30777622a745ca679efe495b076db31583ebd6d094b49d8fca6b49041b0af"
+    },
+    {
+      "target": "vllm_omni/diffusion/cache/exact_projection_cache.py",
+      "source": "changes/exact_projection_cache.py.patch",
+      "source_sha256": "88f95ef94e9303e4ba0508b4b71dcd120dd40f68c692ab6457fa525f2a6e4996",
+      "base_sha256": "31773b5937c8e4f2161b00e502f0f3558b0d14869cf533f5d83a435c1c0162b7",
+      "result_sha256": "1d7db24aa8cea05ba5e60d92dde6d235c871923a25801e102b4e228c844c570b",
+      "wave15a_sha256": "1d7db24aa8cea05ba5e60d92dde6d235c871923a25801e102b4e228c844c570b"
+    },
+    {
+      "target": "vllm_omni/diffusion/ipc.py",
+      "source": "changes/ipc.py.patch",
+      "source_sha256": "3737c2023f78a3a1559df6689e6c8eb254c05587065bdfdd353a94092f76898b",
+      "base_sha256": "f64589f32a0e792a38afe30682a7e25f0f51ba0602a43fd150eb20dcdf74c33e",
+      "result_sha256": "7fcd52ebbbb095a74fb45230c0b319bcdaa1af2e2fd84e54d35c310ec5fc0e9d",
+      "wave15a_sha256": "7fcd52ebbbb095a74fb45230c0b319bcdaa1af2e2fd84e54d35c310ec5fc0e9d"
+    },
+    {
+      "target": "vllm_omni/diffusion/layers/fused_qk_norm_rope.py",
+      "source": "changes/fused_qk_norm_rope.py.patch",
+      "source_sha256": "4cdca3861ac642e3b96bba7729aa0691c91aa96ece3164ca6c9d74296a8dbf17",
+      "base_sha256": "a8abc96041f26625488ad79a69f0e1b1f6e0de12000b6ba485a8a4727df88b25",
+      "result_sha256": "4c6b9e759abc3fdef26aef9bb1e808c0e729b170cc3541ab8df0831a00eb3d74",
+      "wave15a_sha256": "4c6b9e759abc3fdef26aef9bb1e808c0e729b170cc3541ab8df0831a00eb3d74"
+    },
+    {
+      "target": "vllm_omni/diffusion/layers/indexed_modulation.py",
+      "source": "changes/indexed_modulation.py.patch",
+      "source_sha256": "597f3b3757bf8c18b9e20f82d05367cc4ff411145906701451b66d8c24c5e25d",
+      "base_sha256": "c4011f98fc12a0d7fe105a04cf185729020669d3479aa73a43c0d2ae9f9dc47b",
+      "result_sha256": "1ad699133b8cc7de7062823a7370981ef6d5796cfce55a5989d32b209fd98976",
+      "wave15a_sha256": "1ad699133b8cc7de7062823a7370981ef6d5796cfce55a5989d32b209fd98976"
+    },
+    {
+      "target": "vllm_omni/diffusion/model_loader/diffusers_loader.py",
+      "source": "changes/diffusers_loader.py.patch",
+      "source_sha256": "9915d63bba38aaa557a462dd18c9a908ec360ca9db1045c0b501b5f03ee05eaa",
+      "base_sha256": "f2e781f0b0fe9af88e8c8eed9d166b3f29a37a4ea8410f050e9119c51eb6ec22",
+      "result_sha256": "47b400e33d4478b1eb7761a1d414a57eb57f00c4d02b39bca387662b03ac1645",
+      "wave15a_sha256": "47b400e33d4478b1eb7761a1d414a57eb57f00c4d02b39bca387662b03ac1645"
+    },
+    {
+      "target": "vllm_omni/diffusion/model_loader/h3_bounded_prefetch.py",
+      "source": "modules/model_loader/h3_bounded_prefetch.py",
+      "source_sha256": "1bd58300c06b7e5a71a426f8ccb494edc31b5cf5372fbf426237ea583ce1fdf7",
+      "base_sha256": null,
+      "result_sha256": "1bd58300c06b7e5a71a426f8ccb494edc31b5cf5372fbf426237ea583ce1fdf7",
+      "wave15a_sha256": "1bd58300c06b7e5a71a426f8ccb494edc31b5cf5372fbf426237ea583ce1fdf7"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/adaln_cache.py",
+      "source": "changes/adaln_cache.py.patch",
+      "source_sha256": "f3f4a945b83ea2948046ca93dabad55c9c00e60122824c8e260f9b8b0f721dec",
+      "base_sha256": "7b83cf4a6d1c957fb103a2f0a8c2333e26e500ab6d051b8d5ea2448aff7917cc",
+      "result_sha256": "2dbbf09a011fb9f0b87bea47094d323e5e6796495c828db6afdf28027c5df7cb",
+      "wave15a_sha256": "2dbbf09a011fb9f0b87bea47094d323e5e6796495c828db6afdf28027c5df7cb"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/batch8_tiles.py",
+      "source": "modules/models/minimax_h3/batch8_tiles.py",
+      "source_sha256": "f9fe00e2084982e6eb8e787816ea22cb117db957f4b9c7ab6888dc7d6fb442a7",
+      "base_sha256": null,
+      "result_sha256": "f9fe00e2084982e6eb8e787816ea22cb117db957f4b9c7ab6888dc7d6fb442a7",
+      "wave15a_sha256": "f9fe00e2084982e6eb8e787816ea22cb117db957f4b9c7ab6888dc7d6fb442a7"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/batch_tiles_fast.py",
+      "source": "modules/models/minimax_h3/batch_tiles_fast.py",
+      "source_sha256": "db3d7ca54f1314cb67a71a4a1b1a7b12a33d10a4caae35c6a1046d478d76e399",
+      "base_sha256": null,
+      "result_sha256": "db3d7ca54f1314cb67a71a4a1b1a7b12a33d10a4caae35c6a1046d478d76e399",
+      "wave15a_sha256": "db3d7ca54f1314cb67a71a4a1b1a7b12a33d10a4caae35c6a1046d478d76e399"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/denoise_loop.py",
+      "source": "changes/denoise_loop.py.patch",
+      "source_sha256": "6a0af220697f19ca65088b43fd41b1cf0cf8ddbe346d52d8aaca38de121ad1fa",
+      "base_sha256": "48d36a59dffc6716bba4c7b18dd7b72867db1f6c8ee6b1407e39e2f369aa6c4b",
+      "result_sha256": "216ec106e42408b8799ba4815576591e27d7eeda01ea9a0e1350e2a1e21a7e5a",
+      "wave15a_sha256": "216ec106e42408b8799ba4815576591e27d7eeda01ea9a0e1350e2a1e21a7e5a"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/encoder.py",
+      "source": "changes/encoder.py.patch",
+      "source_sha256": "5e442d7668bd183c2f0b940847a8b5525074f6a783ca4e16a6eb4655414bf39a",
+      "base_sha256": "b3486fc1d078aa9b6b5b04168a10f6ff9ad69e61f7a68f241d9d4f5a311752e3",
+      "result_sha256": "f84e25617e8f347a49796a34fda1120759a78f363ea9358d0faa67e3fd493025",
+      "wave15a_sha256": "f84e25617e8f347a49796a34fda1120759a78f363ea9358d0faa67e3fd493025"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/image_vae.py",
+      "source": "changes/image_vae.py.patch",
+      "source_sha256": "b4a03bb1cc5edf2085bfc977a57c1424224606d923da627911e730eec845827a",
+      "base_sha256": "9bf8e1ac4e978cdb484e29d8ea22d22c5aafb281db4ab72a9fba214360368bce",
+      "result_sha256": "b9f31855a93e2bda3a98ce74e110452efcca3f5ecf964bcbc5c7185228e4d80e",
+      "wave15a_sha256": "b9f31855a93e2bda3a98ce74e110452efcca3f5ecf964bcbc5c7185228e4d80e"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py",
+      "source": "changes/minimax_h3_blocks.py.patch",
+      "source_sha256": "1690e295f7ea62cfada17cf8fa513c3e1c98b3a6ae8685d98d2fe6b2e0c47830",
+      "base_sha256": "4a38abcabbc16174474eeac772148957ddf3c4dec298d90b7a317577e0d8a0d1",
+      "result_sha256": "52fc0c2c89c6b1dbeafd1f48a5ae66eaf95def583698ad5a21c6a9fcec262650",
+      "wave15a_sha256": "52fc0c2c89c6b1dbeafd1f48a5ae66eaf95def583698ad5a21c6a9fcec262650"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py",
+      "source": "changes/minimax_h3_transformer.py.patch",
+      "source_sha256": "644cd8112f00d7ee342ea544634b3106749dcd7a638880a618b5a9954429069a",
+      "base_sha256": "4d0e1c76fe4b04bb2179ef18146a55733cb255d1d396676a5378228272b47d5f",
+      "result_sha256": "ccdc20e1fa3233d39aecc1aaf1ca36a4ddbd396fbf0af8d84fa59f873b5aa3e1",
+      "wave15a_sha256": "ccdc20e1fa3233d39aecc1aaf1ca36a4ddbd396fbf0af8d84fa59f873b5aa3e1"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/atb_lcoc.py",
+      "source": "kernels/atb_lcoc.py",
+      "source_sha256": "7f001f6f6e8b52a35f34722aea293734e917c72364f1891add7a5dad6215d849",
+      "base_sha256": null,
+      "result_sha256": "7f001f6f6e8b52a35f34722aea293734e917c72364f1891add7a5dad6215d849",
+      "wave15a_sha256": "7f001f6f6e8b52a35f34722aea293734e917c72364f1891add7a5dad6215d849"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fast_fa.cpp",
+      "source": "kernels/h3_fast_fa.cpp",
+      "source_sha256": "e0dc17e32974a33a7e6452cc9dcfb41dcb0b7cf110a82acb850291ac1dfc300b",
+      "base_sha256": null,
+      "result_sha256": "e0dc17e32974a33a7e6452cc9dcfb41dcb0b7cf110a82acb850291ac1dfc300b",
+      "wave15a_sha256": "e0dc17e32974a33a7e6452cc9dcfb41dcb0b7cf110a82acb850291ac1dfc300b"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fast_fa.py",
+      "source": "kernels/h3_fast_fa.py",
+      "source_sha256": "20b309d94055c16619dd4db3c2891e74a9e06e4cfcdbde62c403811e4e34fe71",
+      "base_sha256": null,
+      "result_sha256": "20b309d94055c16619dd4db3c2891e74a9e06e4cfcdbde62c403811e4e34fe71",
+      "wave15a_sha256": "20b309d94055c16619dd4db3c2891e74a9e06e4cfcdbde62c403811e4e34fe71"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fast_gemm_nz.cpp",
+      "source": "kernels/h3_fast_gemm_nz.cpp",
+      "source_sha256": "2a213173ede55cc000d56cf90ef8a1713e016fb5d36750470c0705a0dfaa3150",
+      "base_sha256": null,
+      "result_sha256": "2a213173ede55cc000d56cf90ef8a1713e016fb5d36750470c0705a0dfaa3150",
+      "wave15a_sha256": "2a213173ede55cc000d56cf90ef8a1713e016fb5d36750470c0705a0dfaa3150"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fast_gemm_nz.py",
+      "source": "kernels/h3_fast_gemm_nz.py",
+      "source_sha256": "29f009978865bbb0d5c73f570473abcc72095c8a0f46bff19ba179b5fe004657",
+      "base_sha256": null,
+      "result_sha256": "29f009978865bbb0d5c73f570473abcc72095c8a0f46bff19ba179b5fe004657",
+      "wave15a_sha256": "29f009978865bbb0d5c73f570473abcc72095c8a0f46bff19ba179b5fe004657"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fast_mod.cpp",
+      "source": "kernels/h3_fast_mod.cpp",
+      "source_sha256": "2ac6228fd2c5510c8aa3e7139f6096f74fa29cf0a080c4509ff94e802025c8d1",
+      "base_sha256": null,
+      "result_sha256": "2ac6228fd2c5510c8aa3e7139f6096f74fa29cf0a080c4509ff94e802025c8d1",
+      "wave15a_sha256": "2ac6228fd2c5510c8aa3e7139f6096f74fa29cf0a080c4509ff94e802025c8d1"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fast_mod.py",
+      "source": "kernels/h3_fast_mod.py",
+      "source_sha256": "53aaabe5d36c3f514dbae71b6da98e15ca9437c3db627d9ac51c73f6f13fdc42",
+      "base_sha256": null,
+      "result_sha256": "53aaabe5d36c3f514dbae71b6da98e15ca9437c3db627d9ac51c73f6f13fdc42",
+      "wave15a_sha256": "53aaabe5d36c3f514dbae71b6da98e15ca9437c3db627d9ac51c73f6f13fdc42"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fast_qkv_bnsd.cpp",
+      "source": "kernels/h3_fast_qkv_bnsd.cpp",
+      "source_sha256": "23bf8eeeb026287ab0e8356679e6f49e493fb422262e4d0a44c6376abdadf51a",
+      "base_sha256": null,
+      "result_sha256": "23bf8eeeb026287ab0e8356679e6f49e493fb422262e4d0a44c6376abdadf51a",
+      "wave15a_sha256": "23bf8eeeb026287ab0e8356679e6f49e493fb422262e4d0a44c6376abdadf51a"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fast_qkv_bnsd.py",
+      "source": "kernels/h3_fast_qkv_bnsd.py",
+      "source_sha256": "68d8de1320100c0a001a1ee3c65b0584ed2e66ad2043b3168549afce577f4605",
+      "base_sha256": null,
+      "result_sha256": "68d8de1320100c0a001a1ee3c65b0584ed2e66ad2043b3168549afce577f4605",
+      "wave15a_sha256": "68d8de1320100c0a001a1ee3c65b0584ed2e66ad2043b3168549afce577f4605"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fused_fc1_swiglu.cpp",
+      "source": "kernels/h3_fused_fc1_swiglu.cpp",
+      "source_sha256": "2ad283e497a99aeb170e78e0942909fbd5675b63e5b94faa882a394c3c9936b6",
+      "base_sha256": null,
+      "result_sha256": "2ad283e497a99aeb170e78e0942909fbd5675b63e5b94faa882a394c3c9936b6",
+      "wave15a_sha256": "2ad283e497a99aeb170e78e0942909fbd5675b63e5b94faa882a394c3c9936b6"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fused_fc1_swiglu.py",
+      "source": "kernels/h3_fused_fc1_swiglu.py",
+      "source_sha256": "b3ae0e3ec11e9ab3510828e9f79c04b8eafbf68737c426f5bb7c6fb81c877693",
+      "base_sha256": null,
+      "result_sha256": "b3ae0e3ec11e9ab3510828e9f79c04b8eafbf68737c426f5bb7c6fb81c877693",
+      "wave15a_sha256": "b3ae0e3ec11e9ab3510828e9f79c04b8eafbf68737c426f5bb7c6fb81c877693"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fused_qkv_rope_bnsd.cpp",
+      "source": "kernels/h3_fused_qkv_rope_bnsd.cpp",
+      "source_sha256": "fa640a67123d25483d18b7a4f0be044ca7ec4a54e4ef8ff2683726e575710450",
+      "base_sha256": null,
+      "result_sha256": "fa640a67123d25483d18b7a4f0be044ca7ec4a54e4ef8ff2683726e575710450",
+      "wave15a_sha256": "fa640a67123d25483d18b7a4f0be044ca7ec4a54e4ef8ff2683726e575710450"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_fused_qkv_rope_bnsd.py",
+      "source": "kernels/h3_fused_qkv_rope_bnsd.py",
+      "source_sha256": "17c2f80857f67250917491f9685a3c4989fdfedef8d33e95aa89a219f205ea26",
+      "base_sha256": null,
+      "result_sha256": "17c2f80857f67250917491f9685a3c4989fdfedef8d33e95aa89a219f205ea26",
+      "wave15a_sha256": "17c2f80857f67250917491f9685a3c4989fdfedef8d33e95aa89a219f205ea26"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_vae_fast_ops.cpp",
+      "source": "kernels/h3_vae_fast_ops.cpp",
+      "source_sha256": "585ba0a5310bec3c1f7062f4a83014c1faf9919435db72553d51547f4f218140",
+      "base_sha256": null,
+      "result_sha256": "585ba0a5310bec3c1f7062f4a83014c1faf9919435db72553d51547f4f218140",
+      "wave15a_sha256": "585ba0a5310bec3c1f7062f4a83014c1faf9919435db72553d51547f4f218140"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_vae_fast_ops.py",
+      "source": "kernels/h3_vae_fast_ops.py",
+      "source_sha256": "374a805ca2bcc8cd7d186e5601476e3c4268fc856194c9603e4f888eaae4b43e",
+      "base_sha256": null,
+      "result_sha256": "374a805ca2bcc8cd7d186e5601476e3c4268fc856194c9603e4f888eaae4b43e",
+      "wave15a_sha256": "374a805ca2bcc8cd7d186e5601476e3c4268fc856194c9603e4f888eaae4b43e"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_vae_postproc.cpp",
+      "source": "kernels/h3_vae_postproc.cpp",
+      "source_sha256": "2af4bd910971b6704d5d996884895f1d621b9d21fce098e3ea7e1f848667a620",
+      "base_sha256": null,
+      "result_sha256": "2af4bd910971b6704d5d996884895f1d621b9d21fce098e3ea7e1f848667a620",
+      "wave15a_sha256": "2af4bd910971b6704d5d996884895f1d621b9d21fce098e3ea7e1f848667a620"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/npu/h3_vae_postproc.py",
+      "source": "kernels/h3_vae_postproc.py",
+      "source_sha256": "8149275a5a8e92c2118021005c6284c8f4ff8ffdd0f37ba29d3a37e2baed755f",
+      "base_sha256": null,
+      "result_sha256": "8149275a5a8e92c2118021005c6284c8f4ff8ffdd0f37ba29d3a37e2baed755f",
+      "wave15a_sha256": "445254708c584c8531a7a148d9ba774c5d318c93f3ab78d3b31d8a252655a165"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py",
+      "source": "changes/pipeline_minimax_h3_image.py.patch",
+      "source_sha256": "d13964ae9d9349316cedf0ca0686068dc142e4fe4a001f1c6f765c6002b28640",
+      "base_sha256": "acb66dcb01104823276fc62695bee85d37c56fd51f1787d810c2fb8aa4285223",
+      "result_sha256": "c9a434ee890d304e53bea0c4afb24ee90f617b2fdda157397d2f6993f303b103",
+      "wave15a_sha256": "c9a434ee890d304e53bea0c4afb24ee90f617b2fdda157397d2f6993f303b103"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/vae_npu_tile_graph/__init__.py",
+      "source": "modules/models/minimax_h3/vae_npu_tile_graph/__init__.py",
+      "source_sha256": "ad87a6b90635415b0d7b8cb86714ab77701f83710ab3fbb5f8d62781cbfe50d8",
+      "base_sha256": null,
+      "result_sha256": "ad87a6b90635415b0d7b8cb86714ab77701f83710ab3fbb5f8d62781cbfe50d8",
+      "wave15a_sha256": "ad87a6b90635415b0d7b8cb86714ab77701f83710ab3fbb5f8d62781cbfe50d8"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/vae_npu_tile_graph/backend.py",
+      "source": "modules/models/minimax_h3/vae_npu_tile_graph/backend.py",
+      "source_sha256": "ff9441a6aeae57ee7b5eeb108b81d04c1fcc41d413521950a096dc533e38f52f",
+      "base_sha256": null,
+      "result_sha256": "ff9441a6aeae57ee7b5eeb108b81d04c1fcc41d413521950a096dc533e38f52f",
+      "wave15a_sha256": "ff9441a6aeae57ee7b5eeb108b81d04c1fcc41d413521950a096dc533e38f52f"
+    },
+    {
+      "target": "vllm_omni/diffusion/models/minimax_h3/vae_npu_tile_graph/session.py",
+      "source": "modules/models/minimax_h3/vae_npu_tile_graph/session.py",
+      "source_sha256": "b8ce699fa7ab9952c827a19d0ea0e8a098a391da8afc2c10fec1163fd9a6a027",
+      "base_sha256": null,
+      "result_sha256": "b8ce699fa7ab9952c827a19d0ea0e8a098a391da8afc2c10fec1163fd9a6a027",
+      "wave15a_sha256": "b8ce699fa7ab9952c827a19d0ea0e8a098a391da8afc2c10fec1163fd9a6a027"
+    },
+    {
+      "target": "vllm_omni/diffusion/sched/request_scheduler.py",
+      "source": "changes/request_scheduler.py.patch",
+      "source_sha256": "23f7f89944b79168384493217d005c8550b194ec30d4f35e52aa626634961abe",
+      "base_sha256": "d292d04973979ee31dd966888c7526970c885151a59b6b6ab801f2aa3521d987",
+      "result_sha256": "890e1d2694a65262ff7db19acb957dcd0354415d680df83c951ca4e51b1d048c",
+      "wave15a_sha256": "890e1d2694a65262ff7db19acb957dcd0354415d680df83c951ca4e51b1d048c"
+    },
+    {
+      "target": "vllm_omni/entrypoints/openai/api_server.py",
+      "source": "changes/api_server.py.patch",
+      "source_sha256": "39b2326e7ac5b0e1fe806293dfcf6a58ec0596e9f57e06bdc40ccfb4c9e077ed",
+      "base_sha256": "6c28fc0aacd754aba52a6c416e1989e2a1c13edc7d9ad3fc93baa0c7c0067d23",
+      "result_sha256": "6e498b751472b291e7efcb9102fbe231a4634116eb9ce2901883a4a1e7c718e8",
+      "wave15a_sha256": "6e498b751472b291e7efcb9102fbe231a4634116eb9ce2901883a4a1e7c718e8"
+    },
+    {
+      "target": "vllm_omni/entrypoints/openai/image_api_utils.py",
+      "source": "changes/image_api_utils.py.patch",
+      "source_sha256": "ce63f12efc6d2f1d6f4d112bdcdf63b46166eb25fff1b97bf8e1e51bf6e5e4ce",
+      "base_sha256": "93e2bb74e4f73b7d129af7f1a4248078abaa822d69abd89ecf14ad5bc70bc2ea",
+      "result_sha256": "e78544a5f2fed37d7e738cee054a353a26b147f882bcb8c7c9f0f400afa3a611",
+      "wave15a_sha256": "e78544a5f2fed37d7e738cee054a353a26b147f882bcb8c7c9f0f400afa3a611"
+    }
+  ]
+}

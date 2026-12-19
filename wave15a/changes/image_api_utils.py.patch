@@ -1,0 +1,393 @@
+diff --git a/vllm_omni/entrypoints/openai/image_api_utils.py b/vllm_omni/entrypoints/openai/image_api_utils.py
+index f8905ed09582dcb8ecc820981b033aae4ed1841e..c84bc11c2b80eb145c232e5bd5fffb64afa9630b 100644
+--- a/vllm_omni/entrypoints/openai/image_api_utils.py
++++ b/vllm_omni/entrypoints/openai/image_api_utils.py
+@@ -25,10 +25,15 @@ import io
+ import struct
+ import zlib
+ from concurrent.futures import ThreadPoolExecutor
++from typing import Any
+ 
+ import numpy as np
+ import PIL.Image
+-import pybase64 as base64
++
++try:
++    import pybase64 as base64
++except ImportError:  # pragma: no cover - fallback when pybase64 is absent
++    import base64
+ 
+ SUPPORTED_LAYERED_RESOLUTIONS = (640, 1024)
+ SUPPORTED_LAYERED_LAYERS_RANGE = range(2, 11)
+@@ -103,12 +108,12 @@ def prepare_image_for_output_format(image: PIL.Image.Image, format: str) -> PIL.
+ 
+ 
+ def encode_image_base64_with_compression(
+-    image: PIL.Image.Image, format: str = "png", output_compression: int = 100
++    image: PIL.Image.Image | np.ndarray, format: str = "png", output_compression: int = 100
+ ) -> str:
+-    """Encode a PIL image to a base64 image string.
++    """Encode a PIL image (or uint8 HWC/HW ndarray) to a base64 image string.
+ 
+     Args:
+-        image: PIL Image object.
++        image: PIL Image object or uint8 NumPy array.
+         format: Output image format, such as "png", "jpeg", or "webp".
+         output_compression: Compression level (0-100), where 100 keeps the
+             best quality for lossy formats and uses the lowest PNG compression.
+@@ -116,6 +121,11 @@ def encode_image_base64_with_compression(
+     Returns:
+         Base64-encoded image string.
+     """
++    if isinstance(image, np.ndarray):
++        if format == "png" and max(0, min(9, 9 - output_compression // 11)) == 0 and can_encode_png_uncompressed(image):
++            return encode_png_uncompressed_b64_bytes(image).decode("ascii")
++        image = PIL.Image.fromarray(image)
++
+     buffer = io.BytesIO()
+     image = prepare_image_for_output_format(image, format)
+     pil_format = "jpeg" if format == "jpg" else format
+@@ -128,7 +138,7 @@ def encode_image_base64_with_compression(
+     if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES:
+         # Level 0 stores the image uncompressed; PIL still runs per-row
+         # adaptive filtering, which cannot shrink stored data.
+-        return base64.b64encode(encode_png_uncompressed(image)).decode("utf-8")
++        return encode_png_uncompressed_b64_bytes(image).decode("ascii")
+     image.save(buffer, format=pil_format, **save_kwargs)
+     buffer.seek(0)
+     return base64.b64encode(buffer.read()).decode("utf-8")
+@@ -136,10 +146,76 @@ def encode_image_base64_with_compression(
+ 
+ # PIL mode -> (PNG color type, channels) for 8-bit images.
+ _UNCOMPRESSED_PNG_MODES = {"L": (0, 1), "RGB": (2, 3), "RGBA": (6, 4)}
++_UNCOMPRESSED_PNG_CHANNELS = {1: (0, "L"), 3: (2, "RGB"), 4: (6, "RGBA")}
+ _STORED_BLOCK = 65535
+ _IDAT_CHUNK = 8 << 20
+ _PNG_THREADS = 8
++_PNG_SUB_ROWS = 64
++_PNG_PARALLEL_THRESHOLD_BYTES = 256 * 1024
++_ADLER32_BASE = 65521
+ _PNG_POOL: ThreadPoolExecutor | None = None
++_PIL_MODE_IS_PROPERTY = isinstance(getattr(PIL.Image.Image, "mode", None), property)
++
++
++class ZeroCopyUint8Image(PIL.Image.Image):
++    """Lazy ``PIL.Image.Image`` wrapper over a contiguous uint8 NumPy array.
++
++    Avoids Pillow's RGB->RGBX allocation/copy (~67 MB at 4K) while preserving
++    ``isinstance(img, PIL.Image.Image)``, ``.size``, ``.mode``, and full
++    compatibility with callers that invoke PIL methods (materializing on demand).
++    """
++
++    def __init__(self, array: np.ndarray) -> None:
++        super().__init__()
++        if not isinstance(array, np.ndarray) or array.dtype != np.uint8:
++            raise ValueError(f"ZeroCopyUint8Image expects a uint8 numpy.ndarray, got {type(array).__name__}")
++        if array.ndim == 3 and array.shape[2] == 1:
++            array = array[:, :, 0]
++        if array.ndim == 2:
++            height, width = array.shape
++            mode = "L"
++        elif array.ndim == 3 and array.shape[2] in (3, 4):
++            height, width = array.shape[0], array.shape[1]
++            mode = "RGB" if array.shape[2] == 3 else "RGBA"
++        else:
++            raise ValueError(f"ZeroCopyUint8Image expects HW or HWC (C in 1,3,4) uint8 array, got {array.shape}")
++        if not array.flags["C_CONTIGUOUS"]:
++            array = np.ascontiguousarray(array)
++        self._ndarray = array
++        self._size = (int(width), int(height))
++        if _PIL_MODE_IS_PROPERTY:
++            self._mode = mode
++        else:
++            self.mode = mode
++        self._materialized = False
++
++    @property
++    def __array_interface__(self) -> dict[str, Any]:
++        if self._materialized:
++            return super().__array_interface__
++        return self._ndarray.__array_interface__
++
++    def _ensure_im(self) -> None:
++        if not self._materialized:
++            real = PIL.Image.fromarray(self._ndarray, mode=self.mode)
++            self.im = real.im
++            self._materialized = True
++
++    def load(self):
++        self._ensure_im()
++        return super().load()
++
++    def tobytes(self, encoder_name: str = "raw", *args: Any) -> bytes:
++        if encoder_name == "raw" and not args and not self._materialized:
++            return self._ndarray.tobytes()
++        self._ensure_im()
++        return super().tobytes(encoder_name, *args)
++
++    def __getstate__(self) -> dict[str, Any]:
++        return {"ndarray": np.asarray(self) if self._materialized else self._ndarray}
++
++    def __setstate__(self, state: dict[str, Any]) -> None:
++        self.__init__(state["ndarray"])
+ 
+ 
+ def _png_pool() -> ThreadPoolExecutor:
+@@ -158,74 +234,204 @@ def _parallel_ranges(fn, total: int) -> None:
+     list(_png_pool().map(lambda index: fn(index * step, min(total, (index + 1) * step)), range(-(-total // step))))
+ 
+ 
+-def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
+-    """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
++def _adler32_combine(adler1: int, adler2: int, len2: int) -> int:
++    """Exact RFC 1950 ``adler32_combine(adler1, adler2, len2)`` modulo 65521."""
++    base = _ADLER32_BASE
++    rem = len2 % base
++    s1 = adler1 & 0xFFFF
++    s2 = (rem * s1) % base
++    s1 += (adler2 & 0xFFFF) + base - 1
++    s2 += ((adler1 >> 16) & 0xFFFF) + ((adler2 >> 16) & 0xFFFF) + base - rem
++    if s1 >= base:
++        s1 -= base
++    if s1 >= base:
++        s1 -= base
++    if s2 >= (base << 1):
++        s2 -= base << 1
++    if s2 >= base:
++        s2 -= base
++    return (s2 << 16) | s1
++
++
++def can_encode_png_uncompressed(image: Any) -> bool:
++    """Return True if ``image`` can be encoded by ``encode_png_uncompressed``."""
++    if isinstance(image, np.ndarray):
++        if image.dtype != np.uint8:
++            return False
++        if image.ndim == 2:
++            return image.shape[0] > 0 and image.shape[1] > 0
++        if image.ndim == 3 and image.shape[2] in _UNCOMPRESSED_PNG_CHANNELS:
++            return image.shape[0] > 0 and image.shape[1] > 0
++        return False
++    if isinstance(image, PIL.Image.Image):
++        width, height = image.size
++        return image.mode in _UNCOMPRESSED_PNG_MODES and width > 0 and height > 0
++    return False
++
++
++def _extract_uncompressed_png_pixels(image: PIL.Image.Image | np.ndarray) -> tuple[np.ndarray, int, int, int, int]:
++    """Return ``(pixels_2d, width, height, color_type, channels)`` with zero copy when possible."""
++    raw_arr: np.ndarray | None = None
++    if isinstance(image, np.ndarray):
++        raw_arr = image
++    elif isinstance(image, PIL.Image.Image):
++        candidate = getattr(image, "_ndarray", None)
++        if isinstance(candidate, np.ndarray) and not getattr(image, "_materialized", True):
++            raw_arr = candidate
++
++    if raw_arr is not None:
++        if raw_arr.dtype != np.uint8:
++            raise ValueError(f"encode_png_uncompressed expects uint8 ndarray, got {raw_arr.dtype}")
++        if raw_arr.ndim == 2:
++            height, width = int(raw_arr.shape[0]), int(raw_arr.shape[1])
++            channels = 1
++        elif raw_arr.ndim == 3 and raw_arr.shape[2] in _UNCOMPRESSED_PNG_CHANNELS:
++            height, width, channels = int(raw_arr.shape[0]), int(raw_arr.shape[1]), int(raw_arr.shape[2])
++        else:
++            raise ValueError(f"encode_png_uncompressed expects HW or HWC (C in 1,3,4) array, got {raw_arr.shape}")
++        color_type, _ = _UNCOMPRESSED_PNG_CHANNELS[channels]
++        contiguous = np.ascontiguousarray(raw_arr)
++        return contiguous.reshape(height, width * channels), width, height, color_type, channels
+ 
+-    Every scanline uses filter type None and the zlib stream holds stored
+-    deflate blocks, so this decodes to exactly the pixels of ``image``. The
+-    file is assembled in one buffer with the copies and checksums spread over
+-    a thread pool; it is several times faster than PIL's level-0 encoder.
+-    """
+     color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
+     width, height = image.size
+     pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
+-    raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
++    return pixels, width, height, color_type, channels
+ 
+-    def fill_rows(start: int, stop: int) -> None:
+-        raw[start:stop, 0] = 0
+-        raw[start:stop, 1:] = pixels[start:stop]
+ 
+-    _parallel_ranges(fill_rows, height)
+-    raw = raw.reshape(-1)
+-    size = raw.size
+-    blocks = max(1, -(-size // _STORED_BLOCK))
+-    lengths = np.full(blocks, _STORED_BLOCK, dtype=np.int64)
+-    lengths[-1] = size - _STORED_BLOCK * (blocks - 1)
+-    headers = np.zeros((blocks, 5), dtype=np.uint8)
+-    headers[-1, 0] = 1  # BFINAL
+-    headers[:, 1], headers[:, 2] = lengths & 0xFF, lengths >> 8
+-    headers[:, 3], headers[:, 4] = ~lengths & 0xFF, (~lengths >> 8) & 0xFF
+-    stream = np.empty(2 + size + 5 * blocks + 4, dtype=np.uint8)
+-    stream[:2] = (0x78, 0x01)
+-    body = stream[2:-4]
+-    full = blocks - 1
+-    if full:
+-        grid = body[: full * (_STORED_BLOCK + 5)].reshape(full, _STORED_BLOCK + 5)
++def encode_png_uncompressed(image: PIL.Image.Image | np.ndarray) -> memoryview:
++    """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
+ 
+-        def fill_blocks(start: int, stop: int) -> None:
+-            grid[start:stop, :5] = headers[start:stop]
+-            grid[start:stop, 5:] = raw[start * _STORED_BLOCK : stop * _STORED_BLOCK].reshape(
+-                stop - start, _STORED_BLOCK
+-            )
++    Accepts either a ``PIL.Image.Image`` (including :class:`ZeroCopyUint8Image`)
++    or a contiguous uint8 HWC/HW ``numpy.ndarray`` directly (zero copy).
+ 
+-        _parallel_ranges(fill_blocks, full)
+-    tail = body[full * (_STORED_BLOCK + 5) :]
+-    tail[:5] = headers[-1]
+-    tail[5:] = raw[full * _STORED_BLOCK :]
+-    stream[-4:] = np.frombuffer(struct.pack(">I", zlib.adler32(raw)), dtype=np.uint8)
++    Every scanline uses filter type None and the zlib stream holds stored
++    deflate blocks, so this decodes to exactly the pixels of ``image`` and is
++    bit-exact with the reference stored-DEFLATE layout. Scanline packing,
++    parallel ``zlib.adler32`` (combined via exact ``adler32_combine``), and
++    per-chunk ``IDAT`` CRC32 are written directly into a single pre-allocated
++    ``bytearray`` to eliminate intermediate 50+ MB buffers.
++    """
++    pixels, width, height, color_type, channels = _extract_uncompressed_png_pixels(image)
++    row_bytes = width * channels
++    row_stride = 1 + row_bytes
++    size = height * row_stride
++    blocks = max(1, -(-size // _STORED_BLOCK))
++    stream_size = 2 + size + 5 * blocks + 4
+ 
+     ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+     head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+     end = _png_chunk(b"IEND", b"")
+-    chunks = -(-stream.size // _IDAT_CHUNK)
+-    output = np.empty(len(head) + stream.size + 12 * chunks + len(end), dtype=np.uint8)
+-    output[: len(head)] = np.frombuffer(head, dtype=np.uint8)
+-    output[output.size - len(end) :] = np.frombuffer(end, dtype=np.uint8)
++    head_len = len(head)
++    chunks = -(-stream_size // _IDAT_CHUNK)
++    total_len = head_len + stream_size + 12 * chunks + len(end)
++
++    output = bytearray(total_len)
++    out_mv = memoryview(output)
++    out_np = np.frombuffer(output, dtype=np.uint8)
++    out_mv[:head_len] = head
++    out_mv[total_len - len(end) :] = end
++
++    def write_stream_slice(s_start: int, data_np: np.ndarray) -> None:
++        pos = 0
++        rem = int(data_np.size)
++        s_pos = s_start
++        while rem > 0:
++            c = s_pos // _IDAT_CHUNK
++            c_off = s_pos - c * _IDAT_CHUNK
++            take = min(rem, _IDAT_CHUNK - c_off)
++            dst = head_len + c * (_IDAT_CHUNK + 12) + 8 + c_off
++            out_np[dst : dst + take] = data_np[pos : pos + take]
++            pos += take
++            s_pos += take
++            rem -= take
++
++    # Zlib header (0x78 0x01: deflate, 32K window, fastest/stored level)
++    out_np[head_len + 8] = 0x78
++    out_np[head_len + 9] = 0x01
++
++    # Stored DEFLATE block headers (5 bytes each)
++    full = blocks - 1
++    full_hdr = np.array((0, 0xFF, 0xFF, 0x00, 0x00), dtype=np.uint8)
++    for b in range(full):
++        write_stream_slice(2 + b * (_STORED_BLOCK + 5), full_hdr)
++    last_len = size - _STORED_BLOCK * full
++    last_hdr = np.array(
++        (1, last_len & 0xFF, (last_len >> 8) & 0xFF, (~last_len) & 0xFF, (~last_len >> 8) & 0xFF),
++        dtype=np.uint8,
++    )
++    write_stream_slice(2 + full * (_STORED_BLOCK + 5), last_hdr)
++
++    def process_strip(rng: tuple[int, int]) -> tuple[int, int]:
++        r0, r1 = rng
++        strip_rows = min(_PNG_SUB_ROWS, r1 - r0)
++        scratch = np.empty((strip_rows, row_stride), dtype=np.uint8)
++        scratch[:, 0] = 0
++        adler = 1
++        total_strip_bytes = 0
++        for rs in range(r0, r1, strip_rows):
++            re = min(r1, rs + strip_rows)
++            view = scratch[: re - rs]
++            view[:, 1:] = pixels[rs:re]
++            flat = view.reshape(-1)
++            adler = zlib.adler32(flat, adler) & 0xFFFFFFFF
++            flat_len = int(flat.size)
++            total_strip_bytes += flat_len
++            raw_pos = rs * row_stride
++            src_pos = 0
++            rem = flat_len
++            while rem > 0:
++                b = raw_pos // _STORED_BLOCK
++                b_off = raw_pos - b * _STORED_BLOCK
++                take = min(rem, _STORED_BLOCK - b_off)
++                s_off = 2 + b * (_STORED_BLOCK + 5) + 5 + b_off
++                write_stream_slice(s_off, flat[src_pos : src_pos + take])
++                raw_pos += take
++                src_pos += take
++                rem -= take
++        return adler, total_strip_bytes
++
++    if size >= _PNG_PARALLEL_THRESHOLD_BYTES and height > 1:
++        step = -(-height // _PNG_THREADS)
++        ranges = [(i * step, min(height, (i + 1) * step)) for i in range(-(-height // step))]
++        adlers = list(_png_pool().map(process_strip, ranges))
++    else:
++        adlers = [process_strip((0, height))]
++
++    adler_total = adlers[0][0]
++    for a, length in adlers[1:]:
++        adler_total = _adler32_combine(adler_total, a, length)
++    write_stream_slice(stream_size - 4, np.frombuffer(struct.pack(">I", adler_total), dtype=np.uint8))
++
+     idat_crc = zlib.crc32(b"IDAT")
+ 
+-    def write_chunk(index: int) -> None:
+-        start, stop = index * _IDAT_CHUNK, min(stream.size, (index + 1) * _IDAT_CHUNK)
+-        offset = len(head) + index * (_IDAT_CHUNK + 12)
+-        payload = stream[start:stop]
+-        crc = zlib.crc32(memoryview(payload), idat_crc) & 0xFFFFFFFF
+-        output[offset : offset + 8] = np.frombuffer(struct.pack(">I", stop - start) + b"IDAT", dtype=np.uint8)
+-        output[offset + 8 : offset + 8 + payload.size] = payload
+-        output[offset + 8 + payload.size : offset + 12 + payload.size] = np.frombuffer(
+-            struct.pack(">I", crc), dtype=np.uint8
+-        )
++    def finalize_chunk(index: int) -> None:
++        start = index * _IDAT_CHUNK
++        stop = min(stream_size, (index + 1) * _IDAT_CHUNK)
++        length = stop - start
++        offset = head_len + index * (_IDAT_CHUNK + 12)
++        out_mv[offset : offset + 8] = struct.pack(">I", length) + b"IDAT"
++        crc = zlib.crc32(out_mv[offset + 8 : offset + 8 + length], idat_crc) & 0xFFFFFFFF
++        out_mv[offset + 8 + length : offset + 12 + length] = struct.pack(">I", crc)
++
++    if chunks > 1:
++        list(_png_pool().map(finalize_chunk, range(chunks)))
++    else:
++        finalize_chunk(0)
++    return out_mv
++
+ 
+-    list(_png_pool().map(write_chunk, range(chunks)))
+-    return output.data.cast("B")
++def encode_png_uncompressed_b64_bytes(image: PIL.Image.Image | np.ndarray) -> bytes:
++    """Encode an 8-bit L/RGB/RGBA image to uncompressed PNG base64 ``bytes``.
++
++    Returns raw ASCII ``bytes`` directly from ``pybase64.b64encode`` (or stdlib
++    ``base64.b64encode``) without an intermediate UTF-8 ``str`` decode copy.
++    """
++    png_mv = encode_png_uncompressed(image)
++    try:
++        return base64.b64encode(png_mv)
++    finally:
++        png_mv.release()
+ 
+ 
+ def _png_chunk(tag: bytes, data: bytes) -> bytes:

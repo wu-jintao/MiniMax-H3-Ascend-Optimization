@@ -1,0 +1,152 @@
+diff --git a/vllm_omni/diffusion/ipc.py b/vllm_omni/diffusion/ipc.py
+index 08b6fdf31cd3fd73f5f9a39b86f1881dca49ea76..edd141198a2ab0df52a54f0500dd276659e9bb1d 100644
+--- a/vllm_omni/diffusion/ipc.py
++++ b/vllm_omni/diffusion/ipc.py
+@@ -11,6 +11,8 @@ serialised through the queue.
+ 
+ from __future__ import annotations
+ 
++import os
++import threading
+ from collections.abc import Iterator
+ from contextlib import suppress
+ from typing import Any, TypeGuard
+@@ -45,6 +47,29 @@ _failed_shm_copies: list[tuple[Any, torch.Tensor, torch.Tensor, torch.Stream]] =
+ # "field packed to None".
+ _UNSET = object()
+ 
++# Thread-local reusable pinned host buffer for non-blocking accelerator D2H
++# when H3_NPU_ASYNC_D2H=1 (avoids repeated 50+ MB host-pinning syscalls).
++_PINNED_HOST_TLS = threading.local()
++_MAX_PINNED_HOST_CACHE_BYTES = 256 * 1024 * 1024
++
++
++def _async_d2h_enabled() -> bool:
++    return os.environ.get("H3_NPU_ASYNC_D2H", "0") == "1"
++
++
++def _get_pinned_host_tensor(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
++    """Return a pinned host tensor of ``(shape, dtype)``, reusing a thread-local buffer."""
++    nbytes = int(np.prod(shape, dtype=np.int64)) * torch.empty((), dtype=dtype).element_size()
++    if nbytes == 0:
++        return torch.empty(shape, dtype=dtype)
++    if _async_d2h_enabled() and nbytes <= _MAX_PINNED_HOST_CACHE_BYTES:
++        buf: torch.Tensor | None = getattr(_PINNED_HOST_TLS, "buffer", None)
++        if buf is None or buf.numel() < nbytes:
++            buf = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
++            _PINNED_HOST_TLS.buffer = buf
++        return buf[:nbytes].view(dtype).view(shape)
++    return torch.empty(shape, dtype=dtype, pin_memory=True)
++
+ 
+ class _SharedMemoryLease:
+     """Keep an unlinked shared-memory mapping alive while array views use it."""
+@@ -80,7 +105,15 @@ def _array_to_shm(array: np.ndarray) -> dict[str, Any]:
+ 
+     array = np.ascontiguousarray(array)
+     shm, shm_array, handle = _new_shm_array(array.shape, array.dtype)
+-    np.copyto(shm_array, array)
++    try:
++        np.copyto(shm_array, array)
++    except BaseException:
++        del shm_array
++        with suppress(Exception):
++            shm.close()
++        with suppress(FileNotFoundError, Exception):
++            shm.unlink()
++        raise
+     del shm_array
+     shm.close()
+     return handle
+@@ -91,23 +124,42 @@ def _array_from_shm(handle: dict[str, Any]) -> np.ndarray:
+     from multiprocessing import shared_memory
+ 
+     shm = shared_memory.SharedMemory(name=handle["name"])
+-    array = np.ndarray(
+-        handle["shape"],
+-        dtype=np.dtype(handle["numpy_dtype"]),
+-        buffer=shm.buf[: handle["nbytes"]],
+-    )
+-    if handle.get("borrow_on_unpack"):
+-        # A base owner survives np.asarray(), slicing, and torch.from_numpy().
+-        # An ndarray subclass attribute does not survive np.asarray().
+-        borrowed = np.asarray(_SharedMemoryLease(shm, array))
+-        shm.unlink()
+-        return borrowed
++    unlinked = False
++    array = None
+     try:
+-        return array.copy()
+-    finally:
++        array = np.ndarray(
++            handle["shape"],
++            dtype=np.dtype(handle["numpy_dtype"]),
++            buffer=shm.buf[: handle["nbytes"]],
++        )
++        if handle.get("borrow_on_unpack"):
++            # A base owner survives np.asarray(), slicing, and torch.from_numpy().
++            # An ndarray subclass attribute does not survive np.asarray().
++            lease = _SharedMemoryLease(shm, array)
++            del array
++            array = None
++            borrowed = np.asarray(lease)
++            with suppress(FileNotFoundError):
++                shm.unlink()
++            unlinked = True
++            return borrowed
++        result = array.copy()
+         del array
++        array = None
+         shm.close()
+-        shm.unlink()
++        with suppress(FileNotFoundError):
++            shm.unlink()
++        unlinked = True
++        return result
++    except BaseException:
++        if array is not None:
++            del array
++        with suppress(Exception):
++            shm.close()
++        if not unlinked:
++            with suppress(FileNotFoundError, Exception):
++                shm.unlink()
++        raise
+ 
+ 
+ def _cuda_registered_shm_copy(tensor: torch.Tensor, d2h_stream: torch.Stream) -> dict[str, Any]:
+@@ -233,13 +285,15 @@ def _tensor_to_shm(
+         if created is not None:
+             created.append(handle)
+         return handle
+-    if d2h_stream is not None:
++    if d2h_stream is not None and tensor.device.type != "cpu":
+         # Non-blocking D2H: copy on side stream to pinned CPU memory.
+         old_stream = torch.accelerator.current_stream()
+         torch.accelerator.set_stream(d2h_stream)
+         try:
+             t = tensor.detach()
+-            cpu = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
++            if not t.is_contiguous():
++                t = t.contiguous()
++            cpu = _get_pinned_host_tensor(tuple(t.shape), t.dtype)
+             cpu.copy_(t, non_blocking=True)
+         finally:
+             torch.accelerator.set_stream(old_stream)
+@@ -251,10 +305,15 @@ def _tensor_to_shm(
+         if original_dtype == torch.bfloat16:
+             tensor = tensor.to(torch.float32)
+     else:
+-        tensor = tensor.detach().cpu().contiguous()
++        tensor = tensor.detach()
++        if tensor.device.type != "cpu":
++            tensor = tensor.cpu()
++        tensor = tensor.contiguous()
+         if original_dtype == torch.bfloat16:
+             tensor = tensor.to(torch.float32)
+     handle = _array_to_shm(tensor.numpy())
++    if _async_d2h_enabled():
++        handle["borrow_on_unpack"] = True
+     handle.update(
+         {
+             "__tensor_shm__": True,

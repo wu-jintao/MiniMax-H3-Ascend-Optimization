@@ -1,0 +1,148 @@
+---
+import { base, repo, pr, translate } from "../lib";
+import Arrow from "./Arrow.astro";
+import runs from "../../../benchmarks/contest.json";
+import measurements from "../../../benchmarks/summary.json";
+const { zh } = Astro.props;
+const t = translate(zh);
+const best = runs.find((x) => x.version === measurements.fastest)!;
+const slides = [
+  { src: base + "art/tide.webp", name: t("Tidal mesh", "潮汐曲面") },
+  { src: base + "art/dusk.webp", name: t("Sunset ridges", "暮色山脊") },
+];
+---
+
+<div class="surface">
+  <header class="wrap">
+    <a href={base + (zh ? "zh/" : "")} class="brand" aria-label={t("H3 Ascend home", "H3 Ascend 首页")}>
+      <img width="38" height="38" src={base + "favicon.svg"} alt="" />
+      H3<span>/</span>Ascend
+    </a>
+    <nav aria-label={t("On this page", "页内导航")}>
+      <a href="#results">{t("Results", "正式成绩")}</a>
+      <a href="#kernels">{t("Kernels", "算子剖析")}</a>
+      <a href="#vae">{t("VAE study", "VAE 实验")}</a>
+      <a href="#reproduce">{t("Reproduce", "复现")}</a>
+    </nav>
+    <div class="head-actions">
+      <a class="language" href={base + (zh ? "" : "zh/")} lang={zh ? "en" : "zh-CN"}>
+        {zh ? "English" : "中文"}
+      </a>
+      <a class="git" href={repo}>
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M12 .6A11.7 11.7 0 0 0 8.3 23.4c.6.1.8-.25.8-.57v-2.21c-3.35.72-4.05-1.42-4.05-1.42-.55-1.38-1.34-1.75-1.34-1.75-1.09-.75.09-.74.09-.74 1.21.09 1.85 1.24 1.85 1.24 1.08 1.85 2.83 1.32 3.52 1.01.1-.78.42-1.31.76-1.61-2.66-.3-5.46-1.34-5.46-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.53.12-3.17 0 0 1.02-.32 3.3 1.23a11.34 11.34 0 0 1 6.01 0c2.28-1.55 3.3-1.23 3.3-1.23.66 1.64.24 2.87.12 3.17.77.84 1.24 1.91 1.24 3.22 0 4.6-2.81 5.62-5.48 5.92.43.37.81 1.1.81 2.23v3.26c0 .32.2.69.82.57A11.7 11.7 0 0 0 12 .6Z" />
+        </svg>{" "}
+        GitHub <Arrow angle={-45} />
+      </a>
+    </div>
+  </header>
+  <div class="hero">
+    <div class="scene">
+      {slides.map(({ src, name }, i) => (
+        <img
+          src={src}
+          alt={name}
+          class:list={["photo", { chosen: i === 0 }]}
+          aria-hidden={i !== 0 ? "true" : "false"}
+          width="1600"
+          height="1600"
+          fetchpriority={i === 0 ? "high" : "low"}
+        />
+      ))}
+      <div class="reticle" aria-hidden="true">
+        <i />
+        <i />
+        <i />
+        <i />
+        <b />
+      </div>
+    </div>
+    <div class="wrap hero-content">
+      <div class="eyebrow">
+        <span class="signal" />
+        {t("4K IMAGE INFERENCE", "4K 图像推理")}
+        <span class="division">/</span> WAVE 15A
+      </div>
+      <h1>
+        MiniMax-H3
+        <br />
+        <em>on Ascend A3</em>
+      </h1>
+      <p>
+        {t(
+          "How our team cut the time for 15 images from 297.71 to 200.91 seconds across two Ascend dies.",
+          "在昇腾 A3 双芯上，我们把生成 15 张 4K 图片的总耗时从 297.71 秒缩短到 200.91 秒。",
+        )}
+      </p>
+      <div class="actions">
+        <a href="#kernels" class="button">
+          {t("Explore the kernels", "看算子实现")} <Arrow angle={90} />
+        </a>
+        <a class="text-link" href={pr}>
+          {t("vLLM-Omni PR", "上游 PR")} #12464 <Arrow angle={-45} />
+        </a>
+      </div>
+    </div>
+    <div class="art-bar wrap">
+      <div class="slide-switch">
+        <div class="scene-text" aria-live="polite">
+          {slides.map(({ name, src }, i) => (
+            <span data-shot={i} hidden={i !== 0}>
+              <strong>{name}</strong> · {t("Illustration", "程序绘图")}
+            </span>
+          ))}
+        </div>
+        {slides.map(({ name, src }, i) => (
+          <button
+            type="button"
+            data-scene={i}
+            title={name}
+            aria-label={name}
+            aria-pressed={i === 0 ? "true" : "false"}
+          >
+            <img loading="lazy" width="42" height="42" src={src} alt="" />
+          </button>
+        ))}
+      </div>
+    </div>
+  </div>
+  <div class="summary-band">
+    <dl class="wrap summary">
+      <div>
+        <dt>{t("Official time · 15 images", "正式耗时 · 15 张")}</dt>
+        <dd>
+          {best.seconds.toFixed(3)}
+          <small> s</small>
+        </dd>
+      </div>
+      <div>
+        <dt>{t("Time saved vs. B8", "相对 B8 降时")}</dt>
+        <dd>
+          {measurements.b8_to_fastest_pct.toFixed(2)}
+          <small>%</small>
+        </dd>
+      </div>
+      <div>
+        <dt>{t("Team score", "团队正式得分")}</dt>
+        <dd>{best.score}</dd>
+      </div>
+      <div>
+        <dt>{t("Official CLIP · 10 samples", "官方 CLIP · 10 题")}</dt>
+        <dd>{best.clip_mean.toFixed(5)}</dd>
+      </div>
+    </dl>
+  </div>
+</div>
+<script>
+  const switches = document.querySelectorAll<HTMLButtonElement>("[data-scene]");
+  switches.forEach((b, index) =>
+    b.addEventListener("click", () => {
+      switches.forEach((v, i) => v.setAttribute("aria-pressed", String(i === index)));
+      document.querySelectorAll(".photo").forEach((photo, i) => {
+        photo.classList.toggle("chosen", i === index);
+        photo.setAttribute("aria-hidden", String(i !== index));
+      });
+      document.querySelectorAll<HTMLElement>("[data-shot]").forEach((v, i) => (v.hidden = i !== index));
+    }),
+  );
+</script>

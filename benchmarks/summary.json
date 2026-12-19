@@ -1,0 +1,94 @@
+{
+  "fastest": "Wave15A",
+  "b8_to_fastest_pct": 32.5162,
+  "tp2": {
+    "qkv": {
+      "slots_per_path": 24,
+      "serial_ms": 8.189255875,
+      "overlapped_ms": 7.914862375,
+      "reduction_pct": 3.3507
+    },
+    "out_proj": {
+      "slots_per_path": 36,
+      "serial_ms": 3.50936975,
+      "overlapped_ms": 2.6142143750000004,
+      "reduction_pct": 25.5076
+    },
+    "fc1": {
+      "slots_per_path": 24,
+      "serial_ms": 10.589728000000001,
+      "overlapped_ms": 10.2875615,
+      "reduction_pct": 2.8534
+    },
+    "fc2": {
+      "slots_per_path": 36,
+      "serial_ms": 6.16909475,
+      "overlapped_ms": 5.045692375,
+      "reduction_pct": 18.2102
+    }
+  },
+  "assembly": {
+    "272": {
+      "base_ms": 0.8251215000000001,
+      "pr_ms": 0.8027455,
+      "reduction_pct": 2.7118
+    },
+    "528": {
+      "base_ms": 0.967017,
+      "pr_ms": 0.9345060000000001,
+      "reduction_pct": 3.362
+    },
+    "608": {
+      "base_ms": 0.966572,
+      "pr_ms": 0.8343565,
+      "reduction_pct": 13.6788
+    },
+    "1024": {
+      "base_ms": 2.164917,
+      "pr_ms": 0.826356,
+      "reduction_pct": 61.8297
+    },
+    "2048": {
+      "base_ms": 6.0944265,
+      "pr_ms": 4.9685690000000005,
+      "reduction_pct": 18.4736
+    },
+    "4096": {
+      "base_ms": 9.895841,
+      "pr_ms": 8.7234515,
+      "reduction_pct": 11.8473
+    }
+  },
+  "decode": {
+    "zh4k-001": {
+      "base": {
+        "paired_calls": 12,
+        "median_ms": 894.4058815,
+        "peak_mib": 3087.51611328125,
+        "reserved_mib": 3306.0
+      },
+      "pr": {
+        "paired_calls": 12,
+        "median_ms": 891.4473089999999,
+        "peak_mib": 2162.7548828125,
+        "reserved_mib": 3306.0
+      },
+      "saved_mib": 924.76123046875
+    },
+    "zh4k-002": {
+      "base": {
+        "paired_calls": 12,
+        "median_ms": 894.977288,
+        "peak_mib": 3087.51611328125,
+        "reserved_mib": 3306.0
+      },
+      "pr": {
+        "paired_calls": 12,
+        "median_ms": 891.5269625,
+        "peak_mib": 2162.7548828125,
+        "reserved_mib": 3306.0
+      },
+      "saved_mib": 924.76123046875
+    }
+  }
+}

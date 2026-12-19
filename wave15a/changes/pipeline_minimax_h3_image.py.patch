@@ -1,0 +1,671 @@
+diff --git a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
+index 4518cec554522ff6aa889a0a707e119a4bf67587..4452bbff35232bf68779d9dd3e76799d06dd54d3 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
++++ b/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py
+@@ -37,6 +37,7 @@ from typing import Any, ClassVar
+ 
+ import numpy as np
+ import torch
++import torch.distributed as dist
+ import torch.nn as nn
+ from PIL import Image, ImageOps
+ from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
+@@ -66,6 +67,7 @@ from .denoise_loop import (
+     MINIMAX_H3_AUDIO_ROW_WIDTH,
+     MINIMAX_H3_IMGVID_COND_TIMESTEP,
+     MiniMaxH3DenoiseBranch,
++    _model_supports_forward_kwarg,
+ )
+ from .encoder import MiniMaxH3Qwen3VLEncoder
+ from .image_resize import resize_lanczos_uint8
+@@ -77,6 +79,13 @@ from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank
+ 
+ logger = init_logger(__name__)
+ 
++
++def _env_flag(name: str, *, default: bool = False) -> bool:
++    raw = os.environ.get(name)
++    if raw is None or not raw.strip():
++        return default
++    return raw.strip() == "1"
++
+ MINIMAX_H3_IMAGE_PIXEL_GRID = 32
+ MINIMAX_H3_IMAGE_DEFAULT_MIN_GENERATION_AREA = 2048 * 2048
+ # 32x32 never enlarges a request; 4096x4096 is the top tier.
+@@ -259,7 +268,17 @@ def _euler_target_step(rows: torch.Tensor, velocity: torch.Tensor, n_cond: int,
+ 
+ 
+ def _image_packed_seq_len(used_rows: int) -> int:
+-    """Used rows (text + target + references) rounded up to 16, plus 16 rows."""
++    """Used rows (text + target + references) rounded up to 16, plus 16 rows.
++
++    When ``H3_NPU_LASER_FAST_PREPROCESS=1`` and ``used_rows >= 256``, align up
++    to a multiple of 256 (while preserving the packed-padding invariant
++    ``pad <= used_rows``) so Q/K/V are natively 256-aligned for Laser Attention
++    with zero pad/unpad copies.
++    """
++    if _env_flag("H3_NPU_LASER_FAST_PREPROCESS") and used_rows >= 256:
++        aligned = ((used_rows + 255) // 256) * 256
++        if aligned - used_rows <= used_rows:
++            return aligned
+     return ((used_rows + 15) // 16) * 16 + 16
+ 
+ 
+@@ -305,6 +324,10 @@ def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
+             arrays = images.cpu().permute(0, 2, 3, 1).contiguous().numpy()
+         if output_type == "np":
+             return arrays
++        if _env_flag("H3_NPU_FAST_PNG_JSON"):
++            from vllm_omni.entrypoints.openai.image_api_utils import ZeroCopyUint8Image
++
++            return [ZeroCopyUint8Image(array) for array in arrays]
+         return [Image.fromarray(array) for array in arrays]
+ 
+     return post_process_func
+@@ -315,10 +338,67 @@ def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
+ # ---------------------------------------------------------------------------
+ 
+ 
++def _plan_batch_chunks(total_items: int) -> list[tuple[int, int]]:
++    """Decompose ``total_items`` into packed batch slices using ``H3_NPU_BATCH_PACK_SIZES``.
++
++    On Ascend 910_9362 (TP=2), live interleaved silicon benchmarks show ``B=3`` and
++    ``B=5`` outperform ``B=1`` while ``B=2`` and ``B=4`` incur Cube/HCCL tiling
++    regression. Default ``H3_NPU_BATCH_PACK_SIZES="3,5"`` therefore maps:
++      5 -> [(0, 5)], 4 -> [(0, 3), (3, 4)], 3 -> [(0, 3)], 2 -> [(0, 1), (1, 2)].
++    """
++    if total_items <= 0:
++        return []
++    if not _env_flag("H3_NPU_BATCH_DIT"):
++        return [(idx, idx + 1) for idx in range(total_items)]
++    raw = os.environ.get("H3_NPU_BATCH_PACK_SIZES", "3,5")
++    allowed: list[int] = []
++    for token in raw.split(","):
++        token = token.strip()
++        if not token:
++            continue
++        try:
++            val = int(token)
++        except ValueError:
++            continue
++        if val >= 2:
++            allowed.append(val)
++    allowed = sorted(set(allowed), reverse=True)
++    if not allowed:
++        return [(idx, idx + 1) for idx in range(total_items)]
++
++    # Dynamic programming: maximize packed items, then prefer fewer chunks (larger valid sizes).
++    # State value: (packed_items, -num_chunks, first_chunk_size)
++    dp: list[tuple[int, int, int]] = [(0, 0, 1)] * (total_items + 1)
++    choice: list[int] = [1] * (total_items + 1)
++    for rem in range(1, total_items + 1):
++        best_val = (dp[rem - 1][0], dp[rem - 1][1] - 1, 1)
++        best_sz = 1
++        for sz in allowed:
++            if sz <= rem:
++                cand = (dp[rem - sz][0] + sz, dp[rem - sz][1] - 1, sz)
++                if cand > best_val:
++                    best_val = cand
++                    best_sz = sz
++        dp[rem] = best_val
++        choice[rem] = best_sz
++
++    chunks: list[tuple[int, int]] = []
++    offset = 0
++    rem = total_items
++    while rem > 0:
++        sz = choice[rem]
++        chunks.append((offset, offset + sz))
++        offset += sz
++        rem -= sz
++    return chunks
++
++
+ class MiniMaxH3ImagePipeline(
+     nn.Module, SupportImageInput, SupportsComponentDiscovery, ProgressBarMixin, DiffusionPipelineProfilerMixin
+ ):
+-    """MiniMax-H3-Image t2i / edit (one image per request)."""
++    """MiniMax-H3-Image t2i / edit (supports compliant packed multi-request batching)."""
++
++    supports_request_batch: ClassVar[bool] = True
+ 
+     _dit_modules: ClassVar[list[str]] = ["transformer"]
+     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
+@@ -402,6 +482,7 @@ class MiniMaxH3ImagePipeline(
+ 
+         dit_group, rank, dit_world = _dit_rank_world()
+         self._dit_rank = rank
++        self._dit_world = dit_world
+         # VAE tiles are spread over every DiT rank; each tile keeps its
+         # single-rank kernels, so outputs do not depend on the rank count.
+         tile_parallel = (od_config.additional_config or {}).get("vae_tile_parallel", True)
+@@ -439,6 +520,11 @@ class MiniMaxH3ImagePipeline(
+                 encoder_block_attrs={},
+                 on_demand_component_paths=frozenset(),
+             )
++        if rank < tp_size and getattr(self.text_encoder, "vision", None) is None:
++            self._offload_plan = replace(
++                self._offload_plan,
++                encoder_block_attrs={"text_encoder": ("text_model.layers",)},
++            )
+         if rank < tp_size:
+             self.weights_sources.append(
+                 DiffusersPipelineLoader.ComponentSource(
+@@ -542,11 +628,18 @@ class MiniMaxH3ImagePipeline(
+ 
+     # -- request parsing -------------------------------------------------------
+ 
+-    def _parse_request(self, request: DiffusionRequestBatch) -> dict[str, Any]:
+-        if len(request.prompts) != 1:
+-            raise OmniClientError("MiniMax-H3-Image generates one image per request")
+-        raw = request.prompts[0]
+-        sampling = request.sampling_params
++    def _vision_tower_skipped(self) -> bool:
++        """Whether the Qwen3-VL vision tower was omitted via ``H3_NPU_SKIP_VISION_TOWER=1``."""
++        encoder = getattr(self, "text_encoder", None)
++        if encoder is None:
++            return False
++        if getattr(encoder, "_skip_vision_tower", False):
++            return True
++        if hasattr(encoder, "vision"):
++            return encoder.vision is None
++        return _env_flag("H3_NPU_SKIP_VISION_TOWER")
++
++    def _parse_single_request(self, raw: Any, sampling: Any, *, is_dummy: bool) -> dict[str, Any]:
+         if isinstance(raw, str):
+             prompt, media, negative = raw, {}, None
+         else:
+@@ -560,7 +653,7 @@ class MiniMaxH3ImagePipeline(
+         if int(getattr(sampling, "num_outputs_per_prompt", 1) or 1) != 1:
+             raise OmniClientError("MiniMax-H3-Image produces exactly one image per request")
+         steps = sampling.num_inference_steps
+-        if request.is_dummy_run():
++        if is_dummy:
+             # Startup warmup runs a prefix of the PDD grid and carries generic
+             # CFG settings that a real request may not set.
+             run_steps = min(max(1, int(steps or 1)), self.num_steps)
+@@ -575,6 +668,12 @@ class MiniMaxH3ImagePipeline(
+             run_steps = self.num_steps
+         images = media.get("image")
+         images = [] if images is None else list(images) if isinstance(images, (list, tuple)) else [images]
++        if is_dummy and images and self._vision_tower_skipped() and "t2i" in self.supported_tasks:
++            logger.info(
++                "MiniMax-H3-Image: running T2I startup dummy warmup "
++                "(vision tower skipped via H3_NPU_SKIP_VISION_TOWER=1)"
++            )
++            images = []
+         task = "edit" if images else "t2i"
+         if task not in self.supported_tasks:
+             raise OmniClientError(
+@@ -614,6 +713,15 @@ class MiniMaxH3ImagePipeline(
+             "output_type": sampling.output_type or "pil",
+         }
+ 
++    def _parse_request(self, request: DiffusionRequestBatch) -> dict[str, Any]:
++        if len(request.prompts) != 1:
++            raise OmniClientError("MiniMax-H3-Image generates one image per request")
++        return self._parse_single_request(
++            request.prompts[0],
++            request.sampling_params,
++            is_dummy=request.is_dummy_run(),
++        )
++
+     # -- stages ----------------------------------------------------------------
+ 
+     @staticmethod
+@@ -641,6 +749,14 @@ class MiniMaxH3ImagePipeline(
+             merge = int(self.processor.image_processor.merge_size) ** 2
+             counts = [int(row.prod()) // merge for row in vision["image_grid_thw"]]
+         ids, tags, text_len = minimax_h3_image_presentation(self.tokenizer, prompt=prompt, image_token_counts=counts)
++        encoder_fast = _env_flag("H3_NPU_ENCODER_FAST")
++        encoder_safe_opts = _env_flag("H3_NPU_ENCODER_SAFE_OPTS", default=True)
++        encoder_on_device_opts = encoder_fast or encoder_safe_opts
++        keep_on_device = (
++            encoder_on_device_opts
++            and not getattr(self, "_model_cpu_offload_modules", None)
++            and not self._uses_manual_component_offload(self.text_encoder)
++        )
+         hidden = None
+         if self._dit_rank < self.text_encoder_tp_size:
+             if getattr(self, "_model_cpu_offload_modules", None):
+@@ -650,11 +766,67 @@ class MiniMaxH3ImagePipeline(
+                     hidden = self.text_encoder.encode_ids(ids, **vision)
+             else:
+                 self.text_encoder.load_to_device()
+-                hidden = self.text_encoder.encode_ids(ids, **vision)
++                if keep_on_device:
++                    hidden = self.text_encoder.encode_ids(ids, return_on_device=True, **vision)
++                else:
++                    hidden = self.text_encoder.encode_ids(ids, **vision)
+             hidden = hidden[:text_len]
++        if encoder_on_device_opts and self.text_encoder_tp_size == getattr(self, "_dit_world", 1):
++            assert hidden is not None
++            if keep_on_device:
++                if hidden.device != self.device or hidden.dtype != torch.bfloat16:
++                    hidden = hidden.to(device=self.device, dtype=torch.bfloat16)
++                return hidden, tags
++            return hidden.to(dtype=torch.bfloat16).cpu(), tags
+         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
++        if keep_on_device:
++            return hidden, tags
+         return hidden.cpu(), tags
+ 
++    def _encode_texts_batch(self, prompts: list[str]) -> list[tuple[torch.Tensor, torch.Tensor]]:
++        """Batch-encode multiple pure-T2I prompts in one Qwen3-VL forward pass."""
++        if (
++            not _env_flag("H3_NPU_BATCH_TEXT_ENCODER")
++            or len(prompts) < 2
++            or self.text_encoder_tp_size != getattr(self, "_dit_world", 1)
++            or getattr(self, "_model_cpu_offload_modules", None)
++            or not callable(getattr(self.text_encoder, "encode_ids_batch", None))
++        ):
++            return [self._encode_text(prompt, []) for prompt in prompts]
++
++        presentations = [
++            minimax_h3_image_presentation(self.tokenizer, prompt=prompt, image_token_counts=[])
++            for prompt in prompts
++        ]
++        ids_list = [ids for ids, _, _ in presentations]
++        encoder_fast = _env_flag("H3_NPU_ENCODER_FAST")
++        encoder_safe_opts = _env_flag("H3_NPU_ENCODER_SAFE_OPTS", default=True)
++        keep_on_device = (encoder_fast or encoder_safe_opts) and not self._uses_manual_component_offload(
++            self.text_encoder
++        )
++
++        if self._uses_manual_component_offload(self.text_encoder):
++            with self._component_on_device(self.text_encoder):
++                hiddens = self.text_encoder.encode_ids_batch(ids_list, return_on_device=False)
++        else:
++            self.text_encoder.load_to_device()
++            hiddens = self.text_encoder.encode_ids_batch(ids_list, return_on_device=keep_on_device)
++
++        if len(hiddens) != len(presentations):
++            raise RuntimeError(
++                f"MiniMax-H3-Image batched text encode returned {len(hiddens)} states for {len(presentations)} prompts"
++            )
++        results: list[tuple[torch.Tensor, torch.Tensor]] = []
++        for hidden, (_, tags, text_len) in zip(hiddens, presentations):
++            hidden = hidden[:text_len]
++            if keep_on_device:
++                if hidden.device != self.device or hidden.dtype != torch.bfloat16:
++                    hidden = hidden.to(device=self.device, dtype=torch.bfloat16)
++            else:
++                hidden = hidden.to(dtype=torch.bfloat16).cpu()
++            results.append((hidden, tags))
++        return results
++
+     def _encode_references(
+         self, references: list[Image.Image], grids: list[tuple[int, int]], generator: torch.Generator
+     ) -> list[torch.Tensor]:
+@@ -694,6 +866,8 @@ class MiniMaxH3ImagePipeline(
+         tags[packed["text_pos"].view(-1)] = text_tags
+         branch = MiniMaxH3DenoiseBranch(packed=packed, text_embeddings=hidden, token_tags=tags, device=self.device)
+         branch.prepare_rope_table(self.transformer)
++        branch.prepare_text_condition(self.transformer)
++        supports_timestep_scalar = _model_supports_forward_kwarg(self.transformer, "timestep_scalar")
+         n_cond = int(anchors.shape[0])
+         _require_reference_prefix(packed["update_mask"], n_cond)
+         anchors = anchors.to(self.device)
+@@ -718,15 +892,322 @@ class MiniMaxH3ImagePipeline(
+                 # writes only them, so the anchor rows need neither re-copying
+                 # nor a zeroed velocity.
+                 kwargs["skip_mask_out_condition"] = True
++                if supports_timestep_scalar:
++                    if n_cond == 0:
++                        kwargs["timestep_scalar"] = float(t)
++                    else:
++                        kwargs["timestep_scalar"] = tuple(sorted({float(t), float(MINIMAX_H3_IMGVID_COND_TIMESTEP)}))
+                 velocity, _ = self.transformer(pdd_step=step, **kwargs)
+                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])
+                 progress_bar.update()
+         return video_rows[n_cond:]
+ 
++    def _denoise_batch(
++        self,
++        *,
++        hiddens: list[torch.Tensor],
++        text_tags_list: list[torch.Tensor],
++        target_noises: list[torch.Tensor],
++        latent_h: int,
++        latent_w: int,
++        num_steps: int,
++    ) -> list[torch.Tensor]:
++        """Run a homogeneous pure-T2I packed batch through MC2-SP DiT (bit-exact with B=1)."""
++        batch_size = len(hiddens)
++        n_img = latent_h * latent_w // 4
++        branches: list[MiniMaxH3DenoiseBranch] = []
++        for hidden, text_tags in zip(hiddens, text_tags_list, strict=True):
++            text_len = int(hidden.shape[0])
++            used = text_len + n_img
++            packed = minimax_h3_packed_sequence_ref2va_blocks(
++                text_len=text_len,
++                latent_t=1,
++                latent_h=latent_h,
++                latent_w=latent_w,
++                audio_t=0,
++                ref_blocks=[],
++                seq_len=_image_packed_seq_len(used),
++            )
++            tags = packed["token_tags"].clone()
++            tags[packed["text_pos"].view(-1)] = text_tags
++            branch = MiniMaxH3DenoiseBranch(packed=packed, text_embeddings=hidden, token_tags=tags, device=self.device)
++            branch.prepare_rope_table(self.transformer)
++            branch.prepare_text_condition(self.transformer)
++            branches.append(branch)
++
++        laser_totals = [int(branch.seq_len) for branch in branches]
++        kv_seqlens = [int(branch.used_len) for branch in branches]
++        trim_enabled = os.environ.get("H3_NPU_TRIM_SP_ROWS", "1") == "1"
++        item_rows: int | None = None
++        if trim_enabled and all(lt == 16640 and 16384 < kv <= 16512 for lt, kv in zip(laser_totals, kv_seqlens)):
++            item_rows = 16512
++        elif (
++            len(set(laser_totals)) == 1
++            and laser_totals[0] >= 256
++            and laser_totals[0] % 256 == 0
++            and all(lt - 256 < kv <= lt for lt, kv in zip(laser_totals, kv_seqlens))
++        ):
++            item_rows = laser_totals[0]
++
++        tp_world = int(getattr(self.transformer, "_mc2_tp_world", 2))
++        can_pack = (
++            item_rows is not None
++            and (batch_size * item_rows) % tp_world == 0
++            and all(
++                branch._all_uniform_timestep
++                and branch.static_kwargs.get("precomputed_text_embed") is not None
++                and branch.static_kwargs.get("rope_table") is not None
++                and int(branch.img_pos_dev.numel()) == n_img
++                for branch in branches
++            )
++        )
++        if not can_pack:
++            empty_anchors = torch.empty((0, _LATENT_CHANNELS * 4), dtype=torch.float32)
++            del branches
++            return [
++                self._denoise(
++                    hidden=hidden,
++                    text_tags=text_tags,
++                    grids=[],
++                    anchors=empty_anchors,
++                    target_noise=target_noise,
++                    latent_h=latent_h,
++                    latent_w=latent_w,
++                    num_steps=num_steps,
++                )
++                for hidden, text_tags, target_noise in zip(hiddens, text_tags_list, target_noises, strict=True)
++            ]
++
++        assert item_rows is not None
++        logger.info(
++            "MiniMax-H3-Image: packed MC2-SP denoise batch_size=%d item_rows=%d kv_seqlens=%s",
++            batch_size,
++            item_rows,
++            kv_seqlens,
++        )
++        rope_tables = [b.static_kwargs["rope_table"][:item_rows].contiguous() for b in branches]
++        rope_packed = torch.cat(rope_tables, dim=0).contiguous()
++        combined_indices = [b.token_tags_dev[:item_rows].clamp(min=0).contiguous() for b in branches]
++        img_pos_list = [b.img_pos_dev for b in branches]
++        text_pos_list = [b.text_pos_dev for b in branches]
++        precomputed_text_embeds = [b.static_kwargs["precomputed_text_embed"] for b in branches]
++        cu_seqlens_list = [b.static_kwargs["packed_seq_params"]["cu_seqlens_q"] for b in branches]
++        del branches
++
++        video_rows_list = [noise.to(self.device) for noise in target_noises]
++        sigmas = minimax_h3_image_run_sigmas(self.pdd_sigmas)
++        sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
++        deltas = sigma_values[:-1] - sigma_values[1:]
++        with self.progress_bar(total=num_steps) as progress_bar:
++            for step in range(num_steps):
++                check_request_cancellation()
++                t = 1.0 - sigmas[step]
++                velocities = self.transformer.forward_batched_sp(
++                    video_rows_list=video_rows_list,
++                    precomputed_text_embeds=precomputed_text_embeds,
++                    img_pos_list=img_pos_list,
++                    text_pos_list=text_pos_list,
++                    combined_indices_list=combined_indices,
++                    rope_tables_list=rope_tables,
++                    batch_rope_packed=rope_packed,
++                    cu_seqlens_list=cu_seqlens_list,
++                    kv_seqlens=kv_seqlens,
++                    laser_totals=laser_totals,
++                    item_rows=item_rows,
++                    pdd_step=step,
++                    timestep_scalar=float(t),
++                )
++                delta = deltas[step]
++                for video_rows, velocity in zip(video_rows_list, velocities, strict=True):
++                    _euler_target_step(video_rows, velocity, 0, delta)
++                progress_bar.update()
++        return video_rows_list
++
++    def _forward_single_parsed(
++        self,
++        parsed: dict[str, Any],
++        *,
++        pre_encoded_text: tuple[torch.Tensor, torch.Tensor] | None = None,
++    ) -> DiffusionOutput:
++        canvas_w, canvas_h = parsed["canvas"]
++        latent_h, latent_w = canvas_h // 16, canvas_w // 16
++        references = parsed["references"]
++
++        generator = torch.Generator(device=parsed["generator_device"]).manual_seed(parsed["seed"])
++        target_noise = self._noise_rows(generator, latent_h, latent_w)
++        vae_refs = [_bound_reference(image, MINIMAX_H3_IMAGE_VAE_SHORT_EDGE) for image in references]
++        grids = [minimax_h3_image_reference_grid(*image.size) for image in vae_refs]
++        anchor_noise = [self._noise_rows(generator, h, w) for h, w in grids]
++        clean_rows = self._encode_references(vae_refs, grids, generator)
++        cond_t = torch.tensor(MINIMAX_H3_IMGVID_COND_TIMESTEP, dtype=torch.float32)
++        anchors = (
++            torch.cat([cond_t * clean + (1.0 - cond_t) * noise for clean, noise in zip(clean_rows, anchor_noise)])
++            if clean_rows
++            else torch.empty((0, _LATENT_CHANNELS * 4), dtype=torch.float32)
++        )
++
++        check_request_cancellation()
++        if pre_encoded_text is not None:
++            hidden, text_tags = pre_encoded_text
++        else:
++            hidden, text_tags = self._encode_text(parsed["prompt"], references)
++        with self._resident_dit_layers_on_device():
++            target = self._denoise(
++                hidden=hidden,
++                text_tags=text_tags,
++                grids=grids,
++                anchors=anchors,
++                target_noise=target_noise,
++                latent_h=latent_h,
++                latent_w=latent_w,
++                num_steps=parsed["steps"],
++            )
++        latent = minimax_h3_unpatchify_video_tokens(
++            target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
++        )
++        if parsed["output_type"] == "latent":
++            return DiffusionOutput(output=latent)
++        check_request_cancellation()
++        direct_u8_hwc = (canvas_w, canvas_h) == (parsed["width"], parsed["height"])
++        pixels = self.vae.decode_latent(
++            latent,
++            group=self._vae_group,
++            use_cuda_graph=self._vae_cuda_graph,
++            return_u8_hwc=direct_u8_hwc,
++        )
++        return self._finalize_decoded_pixels(
++            pixels,
++            canvas_w=canvas_w,
++            canvas_h=canvas_h,
++            width=parsed["width"],
++            height=parsed["height"],
++        )
++
++    def _finalize_decoded_pixels(
++        self,
++        pixels: torch.Tensor | None,
++        *,
++        canvas_w: int,
++        canvas_h: int,
++        width: int,
++        height: int,
++    ) -> DiffusionOutput:
++        async_d2h = _env_flag("H3_NPU_ASYNC_D2H")
++        dp_size = int(getattr(getattr(self.od_config, "parallel_config", None), "data_parallel_size", 1))
++        if pixels is None or (async_d2h and dp_size == 1 and dist.is_initialized() and dist.get_rank() != 0):
++            return DiffusionOutput(output=None)
++        if not (pixels.dtype == torch.uint8 and pixels.ndim == 4 and pixels.shape[-1] == 3):
++            pixels = minimax_h3_quantize_image(pixels)
++            if (canvas_w, canvas_h) != (width, height):
++                pixels = minimax_h3_resize_image_output(pixels, width, height)
++            pixels = pixels.permute(0, 2, 3, 1).contiguous()
++        if not (async_d2h and pixels.device.type != "cpu"):
++            pixels = pixels.cpu()
++        return DiffusionOutput(output=pixels)
++
++    def _forward_batch(self, request: DiffusionRequestBatch) -> list[DiffusionOutput]:
++        check_request_cancellation()
++        parsed_list = [
++            self._parse_single_request(
++                req.prompt,
++                req.sampling_params,
++                is_dummy=req.is_dummy_run_request_id(req.request_id),
++            )
++            for req in request.requests
++        ]
++        pre_encoded: list[tuple[torch.Tensor, torch.Tensor]] | None = None
++        if (
++            _env_flag("H3_NPU_BATCH_TEXT_ENCODER")
++            and len(parsed_list) >= 2
++            and self.text_encoder_tp_size == getattr(self, "_dit_world", 1)
++            and all(not p["references"] for p in parsed_list)
++        ):
++            pre_encoded = self._encode_texts_batch([p["prompt"] for p in parsed_list])
++
++        can_batch_model = (
++            _env_flag("H3_NPU_BATCH_DIT")
++            and callable(getattr(self.transformer, "can_run_batched_sp", None))
++            and self.transformer.can_run_batched_sp()
++        )
++        chunks = _plan_batch_chunks(len(parsed_list)) if can_batch_model else [(i, i + 1) for i in range(len(parsed_list))]
++        outputs: list[DiffusionOutput] = []
++        for start, stop in chunks:
++            chunk = parsed_list[start:stop]
++            homogeneous_t2i = (
++                can_batch_model
++                and len(chunk) >= 2
++                and all(not p["references"] for p in chunk)
++                and len({p["canvas"] for p in chunk}) == 1
++                and len({p["steps"] for p in chunk}) == 1
++            )
++            if not homogeneous_t2i:
++                for offset, p in enumerate(chunk):
++                    item_text = pre_encoded[start + offset] if pre_encoded is not None else None
++                    outputs.append(self._forward_single_parsed(p, pre_encoded_text=item_text))
++                continue
++
++            canvas_w, canvas_h = chunk[0]["canvas"]
++            latent_h, latent_w = canvas_h // 16, canvas_w // 16
++            num_steps = chunk[0]["steps"]
++            target_noises: list[torch.Tensor] = []
++            hiddens: list[torch.Tensor] = []
++            text_tags_list: list[torch.Tensor] = []
++            for offset, p in enumerate(chunk):
++                check_request_cancellation()
++                gen = torch.Generator(device=p["generator_device"]).manual_seed(p["seed"])
++                target_noises.append(self._noise_rows(gen, latent_h, latent_w))
++                if pre_encoded is not None:
++                    hidden, text_tags = pre_encoded[start + offset]
++                else:
++                    hidden, text_tags = self._encode_text(p["prompt"], [])
++                hiddens.append(hidden)
++                text_tags_list.append(text_tags)
++
++            with self._resident_dit_layers_on_device():
++                targets = self._denoise_batch(
++                    hiddens=hiddens,
++                    text_tags_list=text_tags_list,
++                    target_noises=target_noises,
++                    latent_h=latent_h,
++                    latent_w=latent_w,
++                    num_steps=num_steps,
++                )
++            del hiddens, text_tags_list, target_noises
++            for p, target in zip(chunk, targets, strict=True):
++                latent = minimax_h3_unpatchify_video_tokens(
++                    target.float(),
++                    latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS),
++                    patch_size=_PATCH,
++                )
++                if p["output_type"] == "latent":
++                    outputs.append(DiffusionOutput(output=latent))
++                    continue
++                check_request_cancellation()
++                direct_u8_hwc = (canvas_w, canvas_h) == (p["width"], p["height"])
++                pixels = self.vae.decode_latent(
++                    latent,
++                    group=self._vae_group,
++                    use_cuda_graph=self._vae_cuda_graph,
++                    return_u8_hwc=direct_u8_hwc,
++                )
++                outputs.append(
++                    self._finalize_decoded_pixels(
++                        pixels,
++                        canvas_w=canvas_w,
++                        canvas_h=canvas_h,
++                        width=p["width"],
++                        height=p["height"],
++                    )
++                )
++        return outputs
++
+     # no_grad, not inference_mode: the runner selects no_grad for layerwise
+     # offload (DLO), whose hooks read tensor version counters.
+     @torch.no_grad()
+-    def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
++    def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput | list[DiffusionOutput]:
++        requests_list = getattr(request, "requests", None)
++        if requests_list is not None and len(requests_list) > 1:
++            return self._forward_batch(request)
+         check_request_cancellation()
+         parsed = self._parse_request(request)
+         canvas_w, canvas_h = parsed["canvas"]
+@@ -768,14 +1249,30 @@ class MiniMaxH3ImagePipeline(
+         if parsed["output_type"] == "latent":
+             return DiffusionOutput(output=latent)
+         check_request_cancellation()
+-        pixels = self.vae.decode_latent(latent, group=self._vae_group, use_cuda_graph=self._vae_cuda_graph)
+-        # Quantize on the device (the same FP32 arithmetic as on the host) so
+-        # only uint8 bytes cross to the host.
+-        pixels = minimax_h3_quantize_image(pixels)
+-        if (canvas_w, canvas_h) != (parsed["width"], parsed["height"]):
+-            pixels = minimax_h3_resize_image_output(pixels, parsed["width"], parsed["height"])
+-        # Hand the host uint8 HWC images: the writer needs no layout copy.
+-        pixels = pixels.permute(0, 2, 3, 1).contiguous().cpu()
++        direct_u8_hwc = (canvas_w, canvas_h) == (parsed["width"], parsed["height"])
++        pixels = self.vae.decode_latent(
++            latent,
++            group=self._vae_group,
++            use_cuda_graph=self._vae_cuda_graph,
++            return_u8_hwc=direct_u8_hwc,
++        )
++        async_d2h = _env_flag("H3_NPU_ASYNC_D2H")
++        dp_size = int(getattr(getattr(self.od_config, "parallel_config", None), "data_parallel_size", 1))
++        if pixels is None or (async_d2h and dp_size == 1 and dist.is_initialized() and dist.get_rank() != 0):
++            # Non-rank-0 workers discard their reply in WorkerProc._execute_rpc
++            # (should_reply=False), so skip quantize/resize/D2H cleanly.
++            return DiffusionOutput(output=None)
++        if not (pixels.dtype == torch.uint8 and pixels.ndim == 4 and pixels.shape[-1] == 3):
++            # Quantize on the device (the same FP32 arithmetic as on the host) so
++            # only uint8 bytes cross to the host.
++            pixels = minimax_h3_quantize_image(pixels)
++            if (canvas_w, canvas_h) != (parsed["width"], parsed["height"]):
++                pixels = minimax_h3_resize_image_output(pixels, parsed["width"], parsed["height"])
++            # Hand contiguous uint8 HWC images; when H3_NPU_ASYNC_D2H=1 keep them on
++            # the accelerator so WorkerProc._async_output_loop transfers via d2h_stream.
++            pixels = pixels.permute(0, 2, 3, 1).contiguous()
++        if not (async_d2h and pixels.device.type != "cpu"):
++            pixels = pixels.cpu()
+         return DiffusionOutput(output=pixels)
+ 
+ 

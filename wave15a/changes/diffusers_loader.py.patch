@@ -1,0 +1,52 @@
+diff --git a/vllm_omni/diffusion/model_loader/diffusers_loader.py b/vllm_omni/diffusion/model_loader/diffusers_loader.py
+index 15cd5bf34493fc6ea0247fecb3f4368897c0a975..79789abaa82d61bc5bb06e7c5ecc67f70e604dcf 100644
+--- a/vllm_omni/diffusion/model_loader/diffusers_loader.py
++++ b/vllm_omni/diffusion/model_loader/diffusers_loader.py
+@@ -434,11 +434,42 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
+ 
+             weights_iterator = filtered_safetensors_iterator()
+         else:
+-            weights_iterator = safetensors_weights_iterator(
+-                hf_weights_files,
+-                self.load_config.use_tqdm_on_load,
+-                self.load_config.safetensors_load_strategy,
+-            )
++            use_h3_fast_load = os.environ.get("H3_NPU_FAST_WEIGHT_LOAD") == "1"
++            use_h3_serial_prefetch = os.environ.get("H3_NPU_SERIAL_TENSOR_PREFETCH") == "1"
++            if (
++                (use_h3_fast_load or use_h3_serial_prefetch)
++                and getattr(self.od_config, "model_class_name", None) == "MiniMaxH3ImagePipeline"
++                and not getattr(self.od_config, "enable_multithread_weight_load", False)
++                and self.load_config.safetensors_load_strategy in (None, "lazy")
++            ):
++                from vllm_omni.platforms import current_omni_platform
++
++                if current_omni_platform.is_npu():
++                    from vllm_omni.diffusion.model_loader.h3_bounded_prefetch import (
++                        fast_weights_iterator,
++                        weights_iterator as bounded_iterator,
++                    )
++
++                    loader_fn = fast_weights_iterator if use_h3_fast_load else bounded_iterator
++                    weights_iterator = loader_fn(
++                        hf_weights_files,
++                        self.load_config.use_tqdm_on_load,
++                        self.load_config.safetensors_load_strategy,
++                        model=model,
++                        source_prefix=source.prefix,
++                    )
++                else:
++                    weights_iterator = safetensors_weights_iterator(
++                        hf_weights_files,
++                        self.load_config.use_tqdm_on_load,
++                        self.load_config.safetensors_load_strategy,
++                    )
++            else:
++                weights_iterator = safetensors_weights_iterator(
++                    hf_weights_files,
++                    self.load_config.use_tqdm_on_load,
++                    self.load_config.safetensors_load_strategy,
++                )
+ 
+         if self.counter_before_loading_weights == 0.0:
+             self.counter_before_loading_weights = time.perf_counter()
