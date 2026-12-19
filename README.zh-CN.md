@@ -45,7 +45,7 @@ python3 tools/verify.py
 2. **保留全部有效的键和值。** [稠密注意力算子](wave15a/kernels/h3_fast_fa.cpp)使用 BF16 的 Q、K，FP16 的概率与 V，以及 FP32 累加。
 3. **减少中间结果的写回和重读。** [调制算子](wave15a/kernels/h3_fast_mod.cpp)与 [FC1 + SwiGLU](wave15a/kernels/h3_fused_fc1_swiglu.cpp)合并相邻操作。最后由 [VAE](wave15a/changes/image_vae.py.patch) 分块解码并完成[图像拼接与格式转换](wave15a/kernels/h3_vae_postproc.cpp)。
 
-[8 个算子与 Python 绑定](wave15a/kernels) · [运行参数](wave15a/flags.sh) · [源码校验清单](wave15a/manifest.json)
+[8 个算子与 Python 绑定](wave15a/README.md) · [运行参数](wave15a/flags.sh) · [源码校验清单](wave15a/manifest.json)
 
 ## 独立提交给 vLLM-Omni 的改进
 

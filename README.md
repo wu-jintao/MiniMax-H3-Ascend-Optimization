@@ -45,7 +45,7 @@ These are separate two-rank experiments on synthetic inputs. For each synchroniz
 2. **Compute dense attention.** [The attention kernel](wave15a/kernels/h3_fast_fa.cpp) visits the full valid key/value sequence. It uses BF16 queries and keys, FP16 probabilities and values, and FP32 accumulation.
 3. **Reuse intermediate results within a block.** [Modulation](wave15a/kernels/h3_fast_mod.cpp) and [FC1 + SwiGLU](wave15a/kernels/h3_fused_fc1_swiglu.cpp) keep intermediate tensors close to the computation. [The VAE path](wave15a/changes/image_vae.py.patch) handles tiled decoding and [output assembly](wave15a/kernels/h3_vae_postproc.cpp).
 
-[All eight kernels and bindings](wave15a/kernels) · [Execution defaults](wave15a/flags.sh) · [Source manifest](wave15a/manifest.json)
+[All eight kernels and bindings](wave15a/README.md) · [Execution defaults](wave15a/flags.sh) · [Source manifest](wave15a/manifest.json)
 
 ## A separate contribution to vLLM-Omni
 

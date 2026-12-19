@@ -2,7 +2,7 @@
 
 [Project](../README.md) · [中文首页](../README.zh-CN.md) · [Measurement protocol](../benchmarks/README.md)
 
-Choose the smallest check that answers your question. You can verify the numbers, reconstruct the sources and inspect all eight build commands without a model or an accelerator. Device execution requires a matching, already provisioned host.
+Choose the smallest check that answers your question. You can verify the numbers, reconstruct the sources and inspect the [eight build targets](../wave15a/README.md) and their flags without a model or an accelerator. Device execution requires a matching, already provisioned host.
 
 ## 1. Check the records on a laptop
 
